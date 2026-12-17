@@ -16,11 +16,28 @@ pub struct CaskApiServer {
 }
 
 impl CaskApiServer {
+    /// Binds the REST Control Plane API and live dashboard.
+    ///
+    /// If the `CASK_API_TOKEN` environment variable is set and non-empty, all `/api/v1/*` and
+    /// `/metrics` requests must present `Authorization: Bearer <token>`.
     pub async fn bind(addr: SocketAddr, runtime: Arc<CaskRuntime>) -> Result<Self> {
+        let env_token = std::env::var("CASK_API_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty());
+        Self::bind_with_auth(addr, runtime, env_token).await
+    }
+
+    /// Binds the REST Control Plane API with an explicit optional Bearer authentication token.
+    pub async fn bind_with_auth(
+        addr: SocketAddr,
+        runtime: Arc<CaskRuntime>,
+        auth_token: Option<String>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let shutdown = Arc::new(Notify::new());
         let stop = Arc::clone(&shutdown);
+        let auth_token = auth_token.filter(|t| !t.is_empty()).map(Arc::new);
 
         tokio::spawn(async move {
             loop {
@@ -31,8 +48,9 @@ impl CaskApiServer {
                             continue;
                         };
                         let rt = Arc::clone(&runtime);
+                        let tok = auth_token.clone();
                         tokio::spawn(async move {
-                            let _ = handle_api_conn(stream, rt).await;
+                            let _ = handle_api_conn(stream, rt, tok).await;
                         });
                     }
                 }
@@ -61,30 +79,50 @@ impl Drop for CaskApiServer {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_api_conn(mut stream: TcpStream, rt: Arc<CaskRuntime>) -> Result<()> {
+async fn handle_api_conn(
+    mut stream: TcpStream,
+    rt: Arc<CaskRuntime>,
+    auth_token: Option<Arc<String>>,
+) -> Result<()> {
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let _ = stream.set_nodelay(true);
     let mut buf = vec![0u8; 16384];
     let mut filled = 0usize;
 
-    let head_end = loop {
-        if filled == buf.len() {
-            if buf.len() >= 1_048_576 {
-                send_json(&mut stream, 413, "{\"error\":\"payload too large\"}").await?;
-                return Ok(());
+    let head_end = match tokio::time::timeout(READ_TIMEOUT, async {
+        loop {
+            if filled == buf.len() {
+                if buf.len() >= 1_048_576 {
+                    return Ok::<Option<usize>, std::io::Error>(None);
+                }
+                buf.resize(buf.len() * 2, 0);
             }
-            buf.resize(buf.len() * 2, 0);
+            let n = stream.read(&mut buf[filled..]).await?;
+            if n == 0 {
+                return Ok(Some(0));
+            }
+            filled += n;
+            if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(pos + 4));
+            }
         }
-        let n = stream.read(&mut buf[filled..]).await?;
-        if n == 0 {
+    })
+    .await
+    {
+        Ok(Ok(Some(0))) => return Ok(()),
+        Ok(Ok(Some(end))) => end,
+        Ok(Ok(None)) => {
+            send_json(&mut stream, 413, "{\"error\":\"payload too large\"}").await?;
             return Ok(());
         }
-        filled += n;
-        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => {
+            let _ = send_err(&mut stream, 408, "request read timed out").await;
+            return Ok(());
         }
     };
 
-    let (method, path, content_length) = {
+    let (method, path, content_length, provided_bearer) = {
         let head_str = String::from_utf8_lossy(&buf[..head_end]);
         let mut lines = head_str.lines();
         let Some(req_line) = lines.next() else {
@@ -97,14 +135,23 @@ async fn handle_api_conn(mut stream: TcpStream, rt: Arc<CaskRuntime>) -> Result<
         let path = raw_path.split('?').next().unwrap_or(raw_path).to_owned();
 
         let mut content_length = 0usize;
+        let mut provided_bearer: Option<String> = None;
         for l in lines {
             if let Some((k, v)) = l.split_once(':') {
                 if k.eq_ignore_ascii_case("content-length") {
                     content_length = v.trim().parse::<usize>().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    let trimmed = v.trim();
+                    if let Some(tok) = trimmed
+                        .strip_prefix("Bearer ")
+                        .or_else(|| trimmed.strip_prefix("bearer "))
+                    {
+                        provided_bearer = Some(tok.trim().to_owned());
+                    }
                 }
             }
         }
-        (method, path, content_length)
+        (method, path, content_length, provided_bearer)
     };
     let Some(total_needed) = head_end.checked_add(content_length) else {
         send_err(&mut stream, 413, "request payload too large").await?;
@@ -117,19 +164,46 @@ async fn handle_api_conn(mut stream: TcpStream, rt: Arc<CaskRuntime>) -> Result<
     if buf.len() < total_needed {
         buf.resize(total_needed, 0);
     }
-    while filled < total_needed {
-        let n = stream.read(&mut buf[filled..total_needed]).await?;
-        if n == 0 {
-            break;
+    if filled < total_needed {
+        let body_read = tokio::time::timeout(READ_TIMEOUT, async {
+            while filled < total_needed {
+                let n = stream.read(&mut buf[filled..total_needed]).await?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        match body_read {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                let _ = send_err(&mut stream, 408, "request body read timed out").await;
+                return Ok(());
+            }
         }
-        filled += n;
     }
     let body = &buf[head_end..filled.min(total_needed)];
+
+    if let Some(ref expected) = auth_token {
+        let requires_auth = path.starts_with("/api/") || path == "/metrics";
+        if requires_auth {
+            let authorized = provided_bearer
+                .as_deref()
+                .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
+            if !authorized {
+                send_err(&mut stream, 401, "missing or invalid bearer token").await?;
+                return Ok(());
+            }
+        }
+    }
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/") => {
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 DASHBOARD_HTML.len(),
                 DASHBOARD_HTML
             );
@@ -268,16 +342,29 @@ async fn send_json(stream: &mut TcpStream, code: u16, json: &str) -> Result<()> 
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         _ => "Internal Server Error",
     };
     let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
         json.len()
     );
     stream.write_all(resp.as_bytes()).await?;
     Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn send_err(stream: &mut TcpStream, code: u16, msg: &str) -> Result<()> {

@@ -861,12 +861,9 @@ impl DockerIgnore {
         let mut ignored = false;
         for (is_negated, pat) in &self.rules {
             let pat_clean = pat.trim_end_matches('/');
-            let prefix_dir_match = norm.starts_with(pat_clean)
-                && norm.as_bytes().get(pat_clean.len()) == Some(&b'/');
-            if prefix_dir_match
-                || glob_match(pat_clean, norm)
-                || glob_match(pat_clean, base)
-            {
+            let prefix_dir_match =
+                norm.starts_with(pat_clean) && norm.as_bytes().get(pat_clean.len()) == Some(&b'/');
+            if prefix_dir_match || glob_match(pat_clean, norm) || glob_match(pat_clean, base) {
                 ignored = !*is_negated;
             }
         }

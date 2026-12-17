@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, CaskError>;
 
 /// Structured error type covering every subsystem in Cask.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum CaskError {
     #[error("invalid specification: {0}")]
     InvalidSpec(String),

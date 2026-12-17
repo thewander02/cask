@@ -7,6 +7,18 @@ use std::sync::Arc;
 /// Lock-free atomic bitmap IPv4 allocator for a single CIDR subnet.
 ///
 /// Allocates and releases addresses in single-digit nanoseconds with zero mutex contention.
+///
+/// # Example
+/// ```
+/// use cask_runtime::network::SubnetPool;
+/// use std::net::Ipv4Addr;
+///
+/// let pool = SubnetPool::from_cidr("10.220.0.0/29").unwrap();
+/// assert_eq!(pool.gateway(), Ipv4Addr::new(10, 220, 0, 1));
+/// let ip = pool.allocate().unwrap();
+/// assert_eq!(ip, Ipv4Addr::new(10, 220, 0, 2));
+/// assert!(pool.release(ip));
+/// ```
 #[derive(Debug)]
 pub struct SubnetPool {
     cidr: String,

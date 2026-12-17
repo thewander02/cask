@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
-/// Typed RPC requests served by `CaskDaemon` over Cask's binary wire protocol (`AF_UNIX`).
+/// Typed JSON-encoded RPC requests framed inside Cask's 20-byte binary wire header (`AF_UNIX`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -82,6 +82,11 @@ impl CaskDaemon {
     pub fn start(socket_path: impl Into<PathBuf>, runtime: Arc<CaskRuntime>) -> Result<Self> {
         let socket_path = socket_path.into();
         let server = WireServer::bind(&socket_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        }
         let shutdown = Arc::new(Notify::new());
 
         let rt = Arc::clone(&runtime);

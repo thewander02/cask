@@ -157,24 +157,61 @@ impl OciStore {
     }
 
     /// Imports a portable `.tar.gz` image bundle created by `export_tar` directly into Cask's store.
+    ///
+    /// Streams directly from disk while hashing with BLAKE3 and validates every tar entry through
+    /// `unpack_tar_safely` (rejecting path traversal, special device/FIFO entries, and oversized layers).
     pub fn import_tar(
         &self,
         tar_path: &Path,
         tag_override: Option<&str>,
     ) -> Result<ResolvedOciImage> {
-        let raw_bytes = fs::read(tar_path)?;
-        let digest_hex = blake3::hash(&raw_bytes).to_hex().to_string();
-        let stage_dir = self.root.join("images").join(format!("imp-{digest_hex}"));
-        let rootfs_dir = stage_dir.join("rootfs");
-        if rootfs_dir.exists() {
-            let _ = fs::remove_dir_all(&rootfs_dir);
+        struct HashingReader<R> {
+            inner: R,
+            hasher: blake3::Hasher,
         }
-        fs::create_dir_all(&stage_dir)?;
+        impl<R: Read> Read for HashingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                if n > 0 {
+                    self.hasher.update(&buf[..n]);
+                }
+                Ok(n)
+            }
+        }
 
-        let dec = GzDecoder::new(&raw_bytes[..]);
-        let mut archive = tar::Archive::new(dec);
-        archive.set_preserve_permissions(true);
-        archive.unpack(&stage_dir)?;
+        let staging_name = format!("imp-tmp-{}-{}", std::process::id(), crate::now_ns());
+        let temp_stage = self.root.join("images").join(staging_name);
+        fs::create_dir_all(&temp_stage)?;
+
+        let unpack_result = (|| -> Result<String> {
+            let file = File::open(tar_path)?;
+            let hashing = HashingReader {
+                inner: std::io::BufReader::new(file),
+                hasher: blake3::Hasher::new(),
+            };
+            let mut dec = GzDecoder::new(hashing);
+            unpack_tar_safely(&mut dec, &temp_stage)?;
+            // Drain any trailing gzip trailer bytes so the BLAKE3 hash matches the full file.
+            let mut hashing = dec.into_inner();
+            let mut sink = [0u8; 4096];
+            while hashing.read(&mut sink)? > 0 {}
+            Ok(hashing.hasher.finalize().to_hex().to_string())
+        })();
+
+        let digest_hex = match unpack_result {
+            Ok(hex) => hex,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&temp_stage);
+                return Err(e);
+            }
+        };
+
+        let stage_dir = self.root.join("images").join(format!("imp-{digest_hex}"));
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+        fs::rename(&temp_stage, &stage_dir)?;
+        let rootfs_dir = stage_dir.join("rootfs");
 
         let meta_path = stage_dir.join("cask-image.json");
         let mut img: ResolvedOciImage = if meta_path.is_file() {
@@ -570,4 +607,126 @@ fn unpack_tar_safely<R: Read>(reader: R, dest: &Path) -> Result<()> {
         entry.unpack_in(dest)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cask-oci-test-{tag}-{}-{}",
+            std::process::id(),
+            crate::now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unpack_tar_safely_blocks_traversal_and_special_devices_and_applies_whiteouts() {
+        let dir = temp_test_dir("safe-unpack");
+
+        // 1. Path traversal (`../escape.txt`) must be rejected.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(4);
+            hdr.set_mode(0o644);
+            // Set raw path bytes directly to bypass tar::Builder's client-side guard.
+            let raw = hdr.as_gnu_mut().unwrap();
+            let bad = b"../escape.txt";
+            raw.name[..bad.len()].copy_from_slice(bad);
+            hdr.set_cksum();
+            builder.append(&hdr, &b"evil"[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        assert!(unpack_tar_safely(Cursor::new(&tar_bytes), &dir).is_err());
+
+        // 2. FIFO entry must be rejected.
+        let mut fifo_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut fifo_tar);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Fifo);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "badpipe", &[][..]).unwrap();
+            builder.finish().unwrap();
+        }
+        assert!(unpack_tar_safely(Cursor::new(&fifo_tar), &dir).is_err());
+
+        // 3. Whiteout `.wh.old.txt` removes `old.txt`.
+        fs::write(dir.join("old.txt"), b"stale").unwrap();
+        let mut wh_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut wh_tar);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, ".wh.old.txt", &[][..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        unpack_tar_safely(Cursor::new(&wh_tar), &dir).unwrap();
+        assert!(!dir.join("old.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_and_streaming_import_tar_roundtrip_and_reject_traversal() {
+        let dir = temp_test_dir("export-import");
+        let store = OciStore::open(dir.join("oci")).unwrap();
+        let src_rootfs = dir.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("etc")).unwrap();
+        fs::write(src_rootfs.join("etc/hello"), b"world").unwrap();
+
+        let layout = dir.join("layout");
+        OciStore::package_dir_as_oci_layout(
+            &src_rootfs,
+            &layout,
+            "demo:v1",
+            vec!["/bin/sh".to_owned()],
+            vec!["FOO=bar".to_owned()],
+        )
+        .unwrap();
+        let _imported = store.import_oci_layout(&layout, "demo:v1").unwrap();
+
+        let bundle = dir.join("demo.tar.gz");
+        let sz = store.export_tar("demo:v1", &bundle).unwrap();
+        assert!(sz > 0);
+
+        let reimported = store.import_tar(&bundle, Some("demo:reimported")).unwrap();
+        assert_eq!(reimported.reference, "demo:reimported");
+        assert_eq!(
+            fs::read(reimported.rootfs_path.join("etc/hello")).unwrap(),
+            b"world"
+        );
+
+        // Malicious gzipped tarball with `../evil` must be rejected by streaming import_tar.
+        let bad_bundle = dir.join("evil.tar.gz");
+        {
+            let f = File::create(&bad_bundle).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(3);
+            hdr.set_mode(0o644);
+            let raw = hdr.as_gnu_mut().unwrap();
+            raw.name[..7].copy_from_slice(b"../evil");
+            hdr.set_cksum();
+            builder.append(&hdr, &b"bad"[..]).unwrap();
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+        assert!(store.import_tar(&bad_bundle, Some("evil:v1")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

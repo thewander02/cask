@@ -155,7 +155,8 @@ impl StandbyWorker {
 
             let mut sv = [-1 as libc::c_int; 2];
             // SAFETY: creating an AF_UNIX SOCK_STREAM socketpair with two valid output slots.
-            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } == 0
+            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) }
+                == 0
             {
                 // Close parent end on exec, keep child end inherited across posix_spawn!
                 // SAFETY: `sv[0]` is a valid open socket FD.

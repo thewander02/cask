@@ -37,11 +37,19 @@ pub struct VethPairSpec {
 }
 
 /// Pure `nftables` ruleset for a Box network — completely eliminates Docker's `DOCKER-USER` iptables chains.
+///
+/// Bridge-level isolation/NAT lives in `table_name` (`cask_<bridge>`), while per-Box DNAT port
+/// forwarding lives in an independent `dnat_table_name` (`cask_dnat_<iface>`) so provisioning or
+/// tearing down one Box never flushes a sibling Box's published ports.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NftablesPlan {
     pub table_name: String,
     pub bridge_name: String,
     pub ruleset: String,
+    #[serde(default)]
+    pub dnat_table_name: Option<String>,
+    #[serde(default)]
+    pub dnat_ruleset: Option<String>,
 }
 
 /// Pure Linux bridge/TAP/nftables fabric planner and executor.
@@ -81,12 +89,15 @@ impl NetworkFabric {
     }
 
     /// Generates an atomic, declarative `nftables` ruleset enforcing private-by-default tenant isolation,
-    /// optional NAT egress, and explicit DNAT port publishing (zero `DOCKER-USER` chains).
+    /// optional NAT egress, and per-Box DNAT port publishing (zero `DOCKER-USER` chains).
+    ///
+    /// Shared bridge isolation lives in `cask_<bridge>` while per-Box DNAT rules live in a dedicated
+    /// `cask_dnat_<tap>` table so provisioning a second Box never flushes sibling DNAT rules.
     pub fn plan_nftables(network: &NetworkSpec, tap: &TapDeviceSpec) -> NftablesPlan {
         use std::fmt::Write;
         let table_name = format!("cask_{}", tap.bridge_name);
-        let mut rules = String::with_capacity(640);
-        // Declarative idempotent replace: create table if missing, flush old rules, load atomically.
+        let mut rules = String::with_capacity(512);
+        // Declarative idempotent replace of shared bridge forward/postrouting rules only.
         let _ = writeln!(rules, "table inet {table_name}");
         let _ = writeln!(rules, "flush table inet {table_name}");
         let _ = writeln!(rules, "table inet {table_name} {{");
@@ -106,25 +117,6 @@ impl NetworkFabric {
                 "    iifname \"{}\" oifname != \"{}\" drop",
                 tap.bridge_name, tap.bridge_name
             );
-        }
-        rules.push_str("  }\n");
-
-        rules.push_str("  chain prerouting {\n");
-        rules.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
-        for port in &network.ports {
-            if port.public {
-                if let Some(host_port) = port.host_port {
-                    let proto = match port.protocol {
-                        PortProtocol::Udp => "udp",
-                        PortProtocol::Tcp | PortProtocol::Http => "tcp",
-                    };
-                    let _ = writeln!(
-                        rules,
-                        "    {proto} dport {host_port} dnat ip to {}:{}",
-                        tap.guest_ip, port.guest_port
-                    );
-                }
-            }
         }
         rules.push_str("  }\n");
 
@@ -150,10 +142,44 @@ impl NetworkFabric {
         }
         rules.push_str("}\n");
 
+        let dnat_ports: Vec<_> = network
+            .ports
+            .iter()
+            .filter(|p| p.public && p.host_port.is_some())
+            .collect();
+        let (dnat_table_name, dnat_ruleset) = if dnat_ports.is_empty() {
+            (None, None)
+        } else {
+            let dnat_table = sanitize_nft_ident(&format!("cask_dnat_{}", tap.tap_name));
+            let mut dnat = String::with_capacity(256);
+            let _ = writeln!(dnat, "table inet {dnat_table}");
+            let _ = writeln!(dnat, "flush table inet {dnat_table}");
+            let _ = writeln!(dnat, "table inet {dnat_table} {{");
+            dnat.push_str("  chain prerouting {\n");
+            dnat.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
+            for port in dnat_ports {
+                if let Some(host_port) = port.host_port {
+                    let proto = match port.protocol {
+                        PortProtocol::Udp => "udp",
+                        PortProtocol::Tcp | PortProtocol::Http => "tcp",
+                    };
+                    let _ = writeln!(
+                        dnat,
+                        "    {proto} dport {host_port} dnat ip to {}:{}",
+                        tap.guest_ip, port.guest_port
+                    );
+                }
+            }
+            dnat.push_str("  }\n}\n");
+            (Some(dnat_table), Some(dnat))
+        };
+
         NftablesPlan {
             table_name,
             bridge_name: tap.bridge_name.clone(),
             ruleset: rules,
+            dnat_table_name,
+            dnat_ruleset,
         }
     }
 
@@ -244,29 +270,14 @@ impl NetworkFabric {
         Ok(())
     }
 
-    /// Applies an `nftables` plan atomically on Linux (`nft -f -`).
+    /// Applies an `nftables` plan atomically on Linux (`nft -f -`), including any per-Box DNAT table.
     #[cfg(target_os = "linux")]
     pub fn apply_nftables(plan: &NftablesPlan) -> Result<()> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new("nft")
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| CaskError::Network(format!("failed to spawn nft: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(plan.ruleset.as_bytes())?;
+        let mut combined = plan.ruleset.clone();
+        if let Some(ref dnat) = plan.dnat_ruleset {
+            combined.push_str(dnat);
         }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(CaskError::Network(format!(
-                "nft apply failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        Ok(())
+        apply_nftables_script(&combined)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -355,18 +366,13 @@ impl NetworkFabric {
     }
 
     /// Generates an atomic `nftables` ruleset enforcing strict inter-tenant L3 isolation
-    /// (allowing intra-bridge traffic and explicit DNAT ports, dropping cross-tenant bridge forwarding).
+    /// (allowing intra-bridge traffic and per-Box DNAT ports, dropping cross-tenant bridge forwarding).
     pub fn plan_tenant_veth_nftables(network: &NetworkSpec, veth: &VethPairSpec) -> NftablesPlan {
         use std::fmt::Write as _;
-        let table_name = format!(
-            "cask_{}",
-            network
-                .network_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect::<String>()
-        );
+        let table_name = sanitize_nft_ident(&format!("cask_{}", network.network_id));
         let mut rules = String::new();
+        let _ = writeln!(rules, "table inet {table_name}");
+        let _ = writeln!(rules, "flush table inet {table_name}");
         let _ = writeln!(rules, "table inet {table_name} {{");
         rules.push_str("  chain forward {\n");
         rules.push_str("    type filter hook forward priority 0; policy accept;\n");
@@ -399,27 +405,46 @@ impl NetworkFabric {
                 network.cidr, veth.bridge_name
             );
         }
-        rules.push_str("  }\n");
-        rules.push_str("  chain prerouting {\n");
-        rules.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
-        for pm in &network.ports {
-            if let Some(hp) = pm.host_port {
-                let proto = match pm.protocol {
-                    PortProtocol::Tcp | PortProtocol::Http => "tcp",
-                    PortProtocol::Udp => "udp",
-                };
-                let _ = writeln!(
-                    rules,
-                    "    {proto} dport {hp} dnat ip to {}:{}",
-                    veth.guest_ip, pm.guest_port
-                );
-            }
-        }
         rules.push_str("  }\n}\n");
+
+        let dnat_ports: Vec<_> = network
+            .ports
+            .iter()
+            .filter(|pm| pm.host_port.is_some())
+            .collect();
+        let (dnat_table_name, dnat_ruleset) = if dnat_ports.is_empty() {
+            (None, None)
+        } else {
+            let dnat_table = sanitize_nft_ident(&format!("cask_dnat_{}", veth.host_veth));
+            let mut dnat = String::with_capacity(256);
+            let _ = writeln!(dnat, "table inet {dnat_table}");
+            let _ = writeln!(dnat, "flush table inet {dnat_table}");
+            let _ = writeln!(dnat, "table inet {dnat_table} {{");
+            dnat.push_str("  chain prerouting {\n");
+            dnat.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
+            for pm in dnat_ports {
+                if let Some(hp) = pm.host_port {
+                    let proto = match pm.protocol {
+                        PortProtocol::Tcp | PortProtocol::Http => "tcp",
+                        PortProtocol::Udp => "udp",
+                    };
+                    let _ = writeln!(
+                        dnat,
+                        "    {proto} dport {hp} dnat ip to {}:{}",
+                        veth.guest_ip, pm.guest_port
+                    );
+                }
+            }
+            dnat.push_str("  }\n}\n");
+            (Some(dnat_table), Some(dnat))
+        };
+
         NftablesPlan {
             table_name,
             bridge_name: veth.bridge_name.clone(),
             ruleset: rules,
+            dnat_table_name,
+            dnat_ruleset,
         }
     }
 
@@ -485,15 +510,24 @@ impl NetworkFabric {
 
         let plan = Self::plan_tenant_veth_nftables(network, veth);
         let nft_cache = NFT_CACHE.get_or_init(dashmap::DashMap::new);
-        let already_applied = nft_cache
+        let bridge_applied = nft_cache
             .get(&plan.table_name)
             .is_some_and(|r| *r == plan.ruleset);
-        if !already_applied {
-            if let Err(err) = Self::apply_nftables(&plan) {
+        let mut to_apply = String::new();
+        if !bridge_applied {
+            to_apply.push_str(&plan.ruleset);
+        }
+        if let Some(ref dnat) = plan.dnat_ruleset {
+            to_apply.push_str(dnat);
+        }
+        if !to_apply.is_empty() {
+            if let Err(err) = apply_nftables_script(&to_apply) {
                 let _ = run_ip(&["link", "del", &veth.host_veth]);
                 return Err(err);
             }
-            nft_cache.insert(plan.table_name.clone(), plan.ruleset.clone());
+            if !bridge_applied {
+                nft_cache.insert(plan.table_name.clone(), plan.ruleset.clone());
+            }
         }
         Ok(plan)
     }
@@ -528,6 +562,42 @@ impl NetworkFabric {
         }
         tap_res
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_nftables_script(script: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CaskError::Network(format!("failed to spawn nft: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(CaskError::Network(format!(
+            "nft apply failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_nft_ident(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(64)
+        .collect();
+    if out.is_empty() {
+        out.push_str("cask_tbl");
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -657,4 +727,81 @@ fn create_persistent_tap_ioctl(tap_name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::PortMapping;
+
+    #[test]
+    fn sibling_boxes_use_isolated_dnat_tables() {
+        let mut net_a = NetworkSpec {
+            network_id: "proj-1".to_owned(),
+            cidr: "10.220.0.0/24".to_owned(),
+            public_egress: true,
+            assigned_ip: None,
+            ports: vec![PortMapping {
+                guest_port: 8080,
+                host_port: Some(18080),
+                protocol: PortProtocol::Http,
+                public: true,
+            }],
+        };
+        let mut net_b = net_a.clone();
+        net_b.ports[0].host_port = Some(18081);
+
+        let tap_a = NetworkFabric::plan_tap(
+            &BoxId::new("box-a").unwrap(),
+            &net_a,
+            Ipv4Addr::new(10, 220, 0, 2),
+            Ipv4Addr::new(10, 220, 0, 1),
+        );
+        let tap_b = NetworkFabric::plan_tap(
+            &BoxId::new("box-b").unwrap(),
+            &net_b,
+            Ipv4Addr::new(10, 220, 0, 3),
+            Ipv4Addr::new(10, 220, 0, 1),
+        );
+
+        let plan_a = NetworkFabric::plan_nftables(&net_a, &tap_a);
+        let plan_b = NetworkFabric::plan_nftables(&net_b, &tap_b);
+
+        // Shared bridge table is identical and contains no per-box DNAT rules.
+        assert_eq!(plan_a.table_name, plan_b.table_name);
+        assert_eq!(plan_a.ruleset, plan_b.ruleset);
+        assert!(!plan_a.ruleset.contains("dnat ip to"));
+
+        // Per-box DNAT tables are distinct so flushing one never clobbers the sibling.
+        assert_ne!(plan_a.dnat_table_name, plan_b.dnat_table_name);
+        assert!(plan_a
+            .dnat_ruleset
+            .as_deref()
+            .unwrap()
+            .contains("tcp dport 18080 dnat ip to 10.220.0.2:8080"));
+        assert!(plan_b
+            .dnat_ruleset
+            .as_deref()
+            .unwrap()
+            .contains("tcp dport 18081 dnat ip to 10.220.0.3:8080"));
+
+        // Same isolation holds for container veth plans.
+        net_a.public_egress = false;
+        let veth_a = NetworkFabric::plan_veth(
+            &BoxId::new("box-a").unwrap(),
+            &net_a,
+            Ipv4Addr::new(10, 220, 0, 2),
+            Ipv4Addr::new(10, 220, 0, 1),
+        );
+        let veth_b = NetworkFabric::plan_veth(
+            &BoxId::new("box-b").unwrap(),
+            &net_b,
+            Ipv4Addr::new(10, 220, 0, 3),
+            Ipv4Addr::new(10, 220, 0, 1),
+        );
+        let vp_a = NetworkFabric::plan_tenant_veth_nftables(&net_a, &veth_a);
+        let vp_b = NetworkFabric::plan_tenant_veth_nftables(&net_b, &veth_b);
+        assert_ne!(vp_a.dnat_table_name, vp_b.dnat_table_name);
+        assert!(!vp_a.ruleset.contains("dnat ip to"));
+    }
 }

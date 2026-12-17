@@ -518,8 +518,12 @@ struct CachedRouteLookup {
 #[allow(clippy::too_many_lines)]
 async fn handle_http_conn(mut inbound: TcpStream, shared: Arc<RouterShared>) -> Result<()> {
     let _ = inbound.set_nodelay(true);
-    let stripe =
-        (shared.metrics.next_conn_id.0.fetch_add(1, Ordering::Relaxed) as usize) & (METRIC_STRIPES - 1);
+    let stripe = (shared
+        .metrics
+        .next_conn_id
+        .0
+        .fetch_add(1, Ordering::Relaxed) as usize)
+        & (METRIC_STRIPES - 1);
     let mut head_buf = BytesMut::with_capacity(4096);
     let mut resp_buf = BytesMut::with_capacity(4096);
     let mut local_upstreams = LocalUpstreamCache::new(Arc::clone(&shared.idle_pool));
@@ -654,7 +658,11 @@ async fn handle_http_conn(mut inbound: TcpStream, shared: Arc<RouterShared>) -> 
             };
             if let Some(limiter) = limiter {
                 if !limiter.try_acquire() {
-                    shared.metrics.rate_limited.0.fetch_add(1, Ordering::Relaxed);
+                    shared
+                        .metrics
+                        .rate_limited
+                        .0
+                        .fetch_add(1, Ordering::Relaxed);
                     let _ = inbound
                         .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited")
                         .await;
@@ -740,9 +748,17 @@ async fn handle_http_conn(mut inbound: TcpStream, shared: Arc<RouterShared>) -> 
         // Resolve target upstream: zero-alloc primary fast path, failover only on connect failure.
         let mut outbound_pair: Option<(SocketAddr, TcpStream)> = None;
         if let Some(wake) = &route_ref.on_wake {
-            shared.metrics.wakes_triggered.0.fetch_add(1, Ordering::Relaxed);
+            shared
+                .metrics
+                .wakes_triggered
+                .0
+                .fetch_add(1, Ordering::Relaxed);
             let Ok(addr) = wake().await else {
-                shared.metrics.upstream_errors.0.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .metrics
+                    .upstream_errors
+                    .0
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = inbound
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nwake failed")
                     .await;
@@ -802,7 +818,11 @@ async fn handle_http_conn(mut inbound: TcpStream, shared: Arc<RouterShared>) -> 
         }
 
         let Some((up_addr, mut outbound)) = outbound_pair else {
-            shared.metrics.upstream_errors.0.fetch_add(1, Ordering::Relaxed);
+            shared
+                .metrics
+                .upstream_errors
+                .0
+                .fetch_add(1, Ordering::Relaxed);
             let _ = inbound
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 16\r\nConnection: close\r\n\r\nupstream offline")
                 .await;
@@ -828,10 +848,18 @@ async fn handle_http_conn(mut inbound: TcpStream, shared: Arc<RouterShared>) -> 
         }
 
         // Fast HTTP/1.1 framed path (works for both keep-alive AND Connection: close without copy_bidirectional!).
-        if outbound.write_all(&head_buf[..total_req_len]).await.is_err() {
+        if outbound
+            .write_all(&head_buf[..total_req_len])
+            .await
+            .is_err()
+        {
             // Stale pooled keep-alive socket — reconnect once cleanly.
             let Ok(mut fresh) = TcpStream::connect(up_addr).await else {
-                shared.metrics.upstream_errors.0.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .metrics
+                    .upstream_errors
+                    .0
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
             let _ = fresh.set_nodelay(true);

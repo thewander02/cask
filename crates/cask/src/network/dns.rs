@@ -99,28 +99,15 @@ fn build_dns_reply(req: &[u8], records: &DashMap<String, Ipv4Addr>) -> Option<Ve
     let tx_id = [req[0], req[1]];
     let rd_flag = req[2] & 0x01;
 
-    // Parse QNAME labels starting at offset 12.
-    let mut pos = 12usize;
-    let mut labels: Vec<&str> = Vec::new();
-    while pos < req.len() {
-        let len = req[pos] as usize;
-        pos += 1;
-        if len == 0 {
-            break;
-        }
-        if pos + len > req.len() {
-            return None;
-        }
-        labels.push(std::str::from_utf8(&req[pos..pos + len]).ok()?);
-        pos += len;
-    }
-    if pos + 4 > req.len() {
+    // Parse QNAME labels starting at offset 12, enforcing RFC 1035 label (<= 63) and total
+    // wire-name (<= 255) bounds and safely following any compression pointers without loops.
+    let (qname, q_after_name) = parse_dns_qname(req, 12)?;
+    if q_after_name + 4 > req.len() {
         return None;
     }
-    let qtype = u16::from_be_bytes([req[pos], req[pos + 1]]);
-    let qclass = u16::from_be_bytes([req[pos + 2], req[pos + 3]]);
-    let q_end = pos + 4;
-    let qname = labels.join(".").to_ascii_lowercase();
+    let qtype = u16::from_be_bytes([req[q_after_name], req[q_after_name + 1]]);
+    let qclass = u16::from_be_bytes([req[q_after_name + 2], req[q_after_name + 3]]);
+    let q_end = q_after_name + 4;
 
     let answer_ip = if qtype == 1 && qclass == 1 {
         records.get(&qname).map(|r| *r)
@@ -159,4 +146,142 @@ fn build_dns_reply(req: &[u8], records: &DashMap<String, Ipv4Addr>) -> Option<Ve
     }
 
     Some(out)
+}
+
+/// Parses an RFC 1035 domain name starting at `start_offset`.
+///
+/// Enforces label length `<= 63`, total wire name length `<= 255`, rejects reserved label types
+/// (`01`/`10` high bits), and follows compression pointers (`11` high bits) with a strict hop
+/// bound to prevent pointer loops. Returns `(lowercase_fqdn, offset_after_question_name)`.
+fn parse_dns_qname(packet: &[u8], start_offset: usize) -> Option<(String, usize)> {
+    const MAX_LABEL_LEN: usize = 63;
+    const MAX_NAME_WIRE_LEN: usize = 255;
+    const MAX_POINTER_HOPS: usize = 16;
+
+    let mut pos = start_offset;
+    let mut end_offset: Option<usize> = None;
+    let mut hops = 0usize;
+    let mut wire_len = 0usize;
+    let mut labels: Vec<&str> = Vec::new();
+
+    while pos < packet.len() {
+        let len_byte = packet[pos];
+        if len_byte == 0 {
+            wire_len += 1;
+            if wire_len > MAX_NAME_WIRE_LEN {
+                return None;
+            }
+            let after = end_offset.unwrap_or(pos + 1);
+            return Some((labels.join(".").to_ascii_lowercase(), after));
+        }
+        match len_byte & 0xC0 {
+            0x00 => {
+                let len = len_byte as usize;
+                if len > MAX_LABEL_LEN || pos + 1 + len > packet.len() {
+                    return None;
+                }
+                wire_len += 1 + len;
+                if wire_len > MAX_NAME_WIRE_LEN {
+                    return None;
+                }
+                let label = std::str::from_utf8(&packet[pos + 1..pos + 1 + len]).ok()?;
+                labels.push(label);
+                pos += 1 + len;
+            }
+            0xC0 => {
+                if pos + 2 > packet.len() {
+                    return None;
+                }
+                hops += 1;
+                if hops > MAX_POINTER_HOPS {
+                    return None;
+                }
+                let ptr = (usize::from(len_byte & 0x3F) << 8) | usize::from(packet[pos + 1]);
+                if ptr >= pos || ptr < 12 {
+                    return None;
+                }
+                if end_offset.is_none() {
+                    end_offset = Some(pos + 2);
+                }
+                pos = ptr;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_query(labels: &[&[u8]], qtype: u16) -> Vec<u8> {
+        let mut pkt = vec![
+            0x12, 0x34, // tx id
+            0x01, 0x00, // RD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in labels {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label);
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&qtype.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+        pkt
+    }
+
+    #[test]
+    fn resolves_a_record_and_nxdomain() {
+        let records = DashMap::new();
+        records.insert("api.cask.internal".to_owned(), Ipv4Addr::new(10, 220, 0, 7));
+
+        let req = build_query(&[b"API", b"cask", b"internal"], 1);
+        let reply = build_dns_reply(&req, &records).expect("valid reply");
+        assert_eq!(reply[0..2], [0x12, 0x34]);
+        assert_eq!(reply[3] & 0x0F, 0); // NOERROR
+        assert_eq!(&reply[reply.len() - 4..], &[10, 220, 0, 7]);
+
+        let miss = build_query(&[b"missing", b"internal"], 1);
+        let nx = build_dns_reply(&miss, &records).expect("nxdomain reply");
+        assert_eq!(nx[3] & 0x0F, 3); // NXDOMAIN
+    }
+
+    #[test]
+    fn rejects_invalid_label_lengths_and_pointer_loops() {
+        // Reserved label type bits (0x40 / 0x80) must be rejected.
+        let mut bad_label = vec![0u8; 12];
+        bad_label.push(0x41);
+        bad_label.extend_from_slice(&[b'a'; 65]);
+        bad_label.push(0);
+        bad_label.extend_from_slice(&[0, 1, 0, 1]);
+        assert!(parse_dns_qname(&bad_label, 12).is_none());
+
+        // Self-referential compression pointer (points to offset 12) must be rejected.
+        let mut self_ptr = vec![0u8; 12];
+        self_ptr.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1]);
+        assert!(parse_dns_qname(&self_ptr, 12).is_none());
+
+        // Forward pointer must be rejected.
+        let mut fwd_ptr = vec![0u8; 12];
+        fwd_ptr.extend_from_slice(&[0xC0, 20, 0, 1, 0, 1, 0, 0, 0, 0]);
+        assert!(parse_dns_qname(&fwd_ptr, 12).is_none());
+    }
+
+    #[test]
+    fn follows_valid_compression_pointer() {
+        // Put "internal\0" at offset 12, then "db.<ptr to 12>" at offset 22.
+        let mut pkt = vec![0u8; 12];
+        pkt.push(8);
+        pkt.extend_from_slice(b"internal");
+        pkt.push(0);
+        assert_eq!(pkt.len(), 22);
+        pkt.push(2);
+        pkt.extend_from_slice(b"db");
+        pkt.extend_from_slice(&[0xC0, 12]);
+        let (name, after) = parse_dns_qname(&pkt, 22).expect("valid compressed name");
+        assert_eq!(name, "db.internal");
+        assert_eq!(after, 27);
+    }
 }

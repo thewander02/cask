@@ -128,6 +128,18 @@ impl FrameHeader {
 }
 
 /// Zero-copy binary frame carrying an opcode, multiplexed stream id, and byte payload.
+///
+/// # Example
+/// ```
+/// use bytes::{Bytes, BytesMut};
+/// use cask_runtime::protocol::wire::{Frame, OpCode};
+///
+/// let frame = Frame::new(OpCode::Ping, 7, Bytes::from_static(b"hello")).with_crc();
+/// let mut buf = BytesMut::new();
+/// frame.encode_into(&mut buf).unwrap();
+/// let decoded = Frame::decode_from(&mut buf).unwrap().unwrap();
+/// assert_eq!(decoded, frame);
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
     pub op: OpCode,

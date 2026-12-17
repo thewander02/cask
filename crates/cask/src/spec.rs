@@ -54,6 +54,7 @@ impl AsRef<str> for BoxId {
 /// High-level workload profile that composes optimal defaults from Cask's modular primitives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Profile {
     /// Websites, APIs, microservices: minimal overhead, sub-50ms snapshot wake, HTTP routing.
     Web,
@@ -255,6 +256,7 @@ impl ResourceLimits {
 /// Source artifact used to materialize a Box's root filesystem or disk image.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ImageSource {
     /// Pull directly from a remote OCI/Docker registry (zero `dockerd`).
     OciRegistry { reference: String },
@@ -294,6 +296,7 @@ pub struct PortMapping {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum PortProtocol {
     Tcp,
     Udp,
@@ -343,6 +346,7 @@ impl Default for WakePolicy {
 /// Backend execution preference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BackendKind {
     /// Automatically pick the strongest available backend on the current host.
     Auto,
@@ -374,6 +378,7 @@ impl fmt::Display for BackendKind {
 /// Process restart supervision policy for long-running Boxes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RestartPolicy {
     #[default]
     Never,
@@ -386,6 +391,7 @@ pub enum RestartPolicy {
 /// Seccomp-BPF enforcement mode for `LinuxNamespaceBackend`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SeccompMode {
     /// Denies 36 dangerous host/kernel-escape syscalls with `EPERM`.
     #[default]
@@ -424,6 +430,20 @@ pub struct BoxSpec {
 
 impl BoxSpec {
     /// Creates a new specification with profile-tuned defaults.
+    ///
+    /// # Example
+    /// ```
+    /// use cask_runtime::{BackendKind, BoxId, BoxSpec, Profile};
+    ///
+    /// let spec = BoxSpec::builder(Profile::Web)
+    ///     .id(BoxId::new("api-1").unwrap())
+    ///     .backend(BackendKind::NativeSandbox)
+    ///     .command(["/bin/echo", "hello"])
+    ///     .build()
+    ///     .unwrap();
+    /// assert_eq!(spec.id.as_str(), "api-1");
+    /// assert_eq!(spec.profile, Profile::Web);
+    /// ```
     pub fn builder(profile: Profile) -> BoxSpecBuilder {
         BoxSpecBuilder {
             spec: Self {

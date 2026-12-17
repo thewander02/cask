@@ -74,6 +74,7 @@ impl PtyRunner {
         input_bytes: Option<&[u8]>,
     ) -> Result<(i32, Vec<u8>)> {
         let status = rt.status(id)?;
+        let spec = rt.spec(id)?;
         let program = cmd_args
             .first()
             .ok_or_else(|| CaskError::InvalidSpec("pty command cannot be empty".to_owned()))?;
@@ -81,6 +82,14 @@ impl PtyRunner {
         let (master_fd, slave_fd) = open_pty_pair(100, 30)?;
         let slave_raw = slave_fd.as_raw_fd();
         let target_pid = status.pid;
+        #[cfg(target_os = "linux")]
+        let (max_pids, memory_bytes, seccomp_mode) = (
+            spec.resources.max_pids,
+            spec.resources.memory_mb * 1024 * 1024,
+            spec.seccomp_mode,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = spec;
 
         let mut cmd = Command::new(program);
         cmd.args(args).env("TERM", "xterm-256color").env(
@@ -93,8 +102,8 @@ impl PtyRunner {
         #[cfg(not(target_os = "linux"))]
         let _ = target_pid;
 
-        // SAFETY: async-signal-safe PTY setup (`setsid` + `TIOCSCTTY` + `dup2` stdin/out/err)
-        // and optional `setns(2)` entry into a live container's namespaces.
+        // SAFETY: async-signal-safe PTY setup (`setsid` + `TIOCSCTTY` + `dup2` stdin/out/err),
+        // optional `setns(2)` entry into a live container's namespaces, and rlimit/seccomp confinement.
         unsafe {
             cmd.pre_exec(move || {
                 #[cfg(target_os = "linux")]
@@ -120,6 +129,12 @@ impl PtyRunner {
                 if slave_raw > 2 {
                     libc::close(slave_raw);
                 }
+                #[cfg(target_os = "linux")]
+                crate::backend::linux_ns::apply_seccomp_and_rlimits(
+                    max_pids,
+                    memory_bytes,
+                    seccomp_mode,
+                )?;
                 Ok(())
             });
         }
@@ -149,6 +164,7 @@ impl PtyRunner {
     #[cfg(unix)]
     pub fn run_interactive(rt: &CaskRuntime, id: &BoxId, cmd_args: &[String]) -> Result<i32> {
         let status = rt.status(id)?;
+        let spec = rt.spec(id)?;
         let program = cmd_args
             .first()
             .ok_or_else(|| CaskError::InvalidSpec("shell command cannot be empty".to_owned()))?;
@@ -157,6 +173,14 @@ impl PtyRunner {
         let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
         let slave_raw = slave_fd.as_raw_fd();
         let target_pid = status.pid;
+        #[cfg(target_os = "linux")]
+        let (max_pids, memory_bytes, seccomp_mode) = (
+            spec.resources.max_pids,
+            spec.resources.memory_mb * 1024 * 1024,
+            spec.seccomp_mode,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = spec;
 
         let mut cmd = Command::new(program);
         cmd.args(args)
@@ -174,7 +198,7 @@ impl PtyRunner {
         #[cfg(not(target_os = "linux"))]
         let _ = target_pid;
 
-        // SAFETY: standard PTY slave promotion + optional `setns(2)` container namespace entry.
+        // SAFETY: standard PTY slave promotion + optional `setns(2)` container namespace entry + seccomp.
         unsafe {
             cmd.pre_exec(move || {
                 #[cfg(target_os = "linux")]
@@ -200,6 +224,12 @@ impl PtyRunner {
                 if slave_raw > 2 {
                     libc::close(slave_raw);
                 }
+                #[cfg(target_os = "linux")]
+                crate::backend::linux_ns::apply_seccomp_and_rlimits(
+                    max_pids,
+                    memory_bytes,
+                    seccomp_mode,
+                )?;
                 Ok(())
             });
         }

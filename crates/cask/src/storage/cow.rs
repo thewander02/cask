@@ -7,6 +7,7 @@ use std::time::Instant;
 /// Actual Copy-on-Write mechanism used by a clone operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CowMethod {
     ApfsClonefile,
     LinuxFiclone,
@@ -283,11 +284,7 @@ fn linux_reflink_dir_fd(src_dir_fd: libc::c_int, dst_dir_fd: libc::c_int) -> std
                 let n = n as usize;
                 link_buf[n] = 0;
                 if unsafe {
-                    libc::symlinkat(
-                        link_buf.as_ptr().cast(),
-                        dst_dir_fd,
-                        name_cstr.as_ptr(),
-                    )
+                    libc::symlinkat(link_buf.as_ptr().cast(), dst_dir_fd, name_cstr.as_ptr())
                 } != 0
                 {
                     iter_err = Some(std::io::Error::last_os_error());
@@ -391,7 +388,9 @@ fn linux_reflink_dir_fd(src_dir_fd: libc::c_int, dst_dir_fd: libc::c_int) -> std
     }
 
     if subdirs.len() >= 2 {
-        let res = subdirs.par_iter().try_for_each(|&(s, d)| linux_reflink_dir_fd(s, d));
+        let res = subdirs
+            .par_iter()
+            .try_for_each(|&(s, d)| linux_reflink_dir_fd(s, d));
         for (s, d) in subdirs {
             unsafe {
                 libc::close(s);

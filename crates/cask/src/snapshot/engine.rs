@@ -20,6 +20,7 @@ pub const SNAPSHOT_PAGE_SIZE: usize = 4096;
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SnapshotCompression {
     /// Raw 4 KiB page-aligned memory region for instant O(1) demand-paged `mmap` restore.
     RawDemandPaged = 1,
@@ -484,11 +485,9 @@ impl SnapshotEngine {
             let meta_end = SNAPSHOT_PAGE_SIZE.checked_add(state_len).ok_or_else(|| {
                 CaskError::Snapshot("sparse snapshot metadata offset overflow".to_owned())
             })?;
-            let meta_bytes = mmap
-                .get(SNAPSHOT_PAGE_SIZE..meta_end)
-                .ok_or_else(|| {
-                    CaskError::Snapshot("truncated sparse snapshot metadata".to_owned())
-                })?;
+            let meta_bytes = mmap.get(SNAPSHOT_PAGE_SIZE..meta_end).ok_or_else(|| {
+                CaskError::Snapshot("truncated sparse snapshot metadata".to_owned())
+            })?;
             let parsed_meta: SnapshotMetadata = serde_json::from_slice(meta_bytes)?;
             self.meta_cache
                 .insert(snapshot_id.to_owned(), Arc::new(parsed_meta.clone()));
@@ -497,7 +496,11 @@ impl SnapshotEngine {
 
         #[cfg(target_os = "linux")]
         unsafe {
-            let _ = libc::madvise(mmap.as_ptr().cast_mut().cast(), mmap.len(), libc::MADV_WILLNEED);
+            let _ = libc::madvise(
+                mmap.as_ptr().cast_mut().cast(),
+                mmap.len(),
+                libc::MADV_WILLNEED,
+            );
         }
 
         let payload_offset = usize::try_from(parsed.payload_offset).map_err(|_| {
@@ -738,9 +741,9 @@ impl SnapshotEngine {
         } else {
             let state_len = usize::try_from(parsed.state_len)
                 .map_err(|_| CaskError::Snapshot("snapshot metadata length overflow".to_owned()))?;
-            let meta_end = SNAPSHOT_PAGE_SIZE
-                .checked_add(state_len)
-                .ok_or_else(|| CaskError::Snapshot("snapshot metadata offset overflow".to_owned()))?;
+            let meta_end = SNAPSHOT_PAGE_SIZE.checked_add(state_len).ok_or_else(|| {
+                CaskError::Snapshot("snapshot metadata offset overflow".to_owned())
+            })?;
             let meta_bytes = mmap
                 .get(SNAPSHOT_PAGE_SIZE..meta_end)
                 .ok_or_else(|| CaskError::Snapshot("truncated snapshot metadata".to_owned()))?;
@@ -786,7 +789,11 @@ impl SnapshotEngine {
         }
         #[cfg(target_os = "linux")]
         unsafe {
-            let _ = libc::madvise(mmap.as_ptr().cast_mut().cast(), mmap.len(), libc::MADV_WILLNEED);
+            let _ = libc::madvise(
+                mmap.as_ptr().cast_mut().cast(),
+                mmap.len(),
+                libc::MADV_WILLNEED,
+            );
         }
         let parsed = parse_header(&mmap[0..SNAPSHOT_PAGE_SIZE])?;
         if parsed.mode != SnapshotCompression::Lz4Parallel {
@@ -799,8 +806,9 @@ impl SnapshotEngine {
         let metadata: SnapshotMetadata = if let Some(cached) = self.meta_cache.get(snapshot_id) {
             (**cached).clone()
         } else {
-            let state_len = usize::try_from(parsed.state_len)
-                .map_err(|_| CaskError::Snapshot("LZ4 snapshot metadata length overflow".to_owned()))?;
+            let state_len = usize::try_from(parsed.state_len).map_err(|_| {
+                CaskError::Snapshot("LZ4 snapshot metadata length overflow".to_owned())
+            })?;
             let meta_end = SNAPSHOT_PAGE_SIZE.checked_add(state_len).ok_or_else(|| {
                 CaskError::Snapshot("LZ4 snapshot metadata offset overflow".to_owned())
             })?;
@@ -920,8 +928,9 @@ impl SnapshotEngine {
         let metadata: SnapshotMetadata = if let Some(cached) = self.meta_cache.get(snapshot_id) {
             (**cached).clone()
         } else {
-            let state_len = usize::try_from(parsed.state_len)
-                .map_err(|_| CaskError::Snapshot("LZ4 snapshot metadata length overflow".to_owned()))?;
+            let state_len = usize::try_from(parsed.state_len).map_err(|_| {
+                CaskError::Snapshot("LZ4 snapshot metadata length overflow".to_owned())
+            })?;
             let meta_end = SNAPSHOT_PAGE_SIZE.checked_add(state_len).ok_or_else(|| {
                 CaskError::Snapshot("LZ4 snapshot metadata offset overflow".to_owned())
             })?;
@@ -1258,9 +1267,7 @@ fn is_zero_page_simd(page: &[u8]) -> bool {
 #[target_feature(enable = "avx2")]
 #[allow(clippy::cast_ptr_alignment)]
 unsafe fn is_zero_page_avx2(page: &[u8]) -> bool {
-    use std::arch::x86_64::{
-        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256,
-    };
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256};
     let mut ptr = page.as_ptr();
     let len = page.len();
     let mut i = 0usize;

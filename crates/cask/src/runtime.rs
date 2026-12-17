@@ -63,6 +63,14 @@ impl RuntimeConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedNetwork {
+    tap: Option<TapDeviceSpec>,
+    veth: Option<VethPairSpec>,
+    nft_table: Option<String>,
+    dnat_table: Option<String>,
+}
+
 #[derive(Debug)]
 struct BoxRecord {
     spec: BoxSpec,
@@ -71,6 +79,7 @@ struct BoxRecord {
     tap: Option<TapDeviceSpec>,
     veth: Option<VethPairSpec>,
     nft_table: Option<String>,
+    dnat_table: Option<String>,
     log_ring: Arc<LogRingBuffer>,
     restart_count: u32,
     oom_kills: u64,
@@ -82,8 +91,10 @@ enum JanitorTask {
         box_id: BoxId,
         meta_path: PathBuf,
         spec_path: PathBuf,
+        net_path: Option<PathBuf>,
         status: Box<BoxStatus>,
         spec: Box<BoxSpec>,
+        network: Option<Box<PersistedNetwork>>,
     },
     RemoveDir {
         box_id: BoxId,
@@ -117,8 +128,10 @@ fn spawn_janitor_thread() -> std::sync::mpsc::Sender<JanitorTask> {
                             box_id,
                             meta_path,
                             spec_path,
+                            net_path,
                             status,
                             mut spec,
+                            network,
                         } => {
                             if destroyed.contains(&box_id) {
                                 continue;
@@ -129,6 +142,11 @@ fn spawn_janitor_thread() -> std::sync::mpsc::Sender<JanitorTask> {
                             }
                             if let Ok(encoded_spec) = serde_json::to_vec(&spec) {
                                 let _ = write_private_json(&spec_path, &encoded_spec);
+                            }
+                            if let (Some(np), Some(net)) = (net_path, network) {
+                                if let Ok(encoded_net) = serde_json::to_vec(&net) {
+                                    let _ = write_private_json(&np, &encoded_net);
+                                }
                             }
                         }
                         JanitorTask::RemoveDir { dir, .. } => {
@@ -255,15 +273,20 @@ impl CaskRuntime {
                     self.config.log_ring_bytes,
                 ))
             };
+            let persisted_net = fs::read(box_dir.join("network.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<PersistedNetwork>(&raw).ok())
+                .unwrap_or_default();
             self.boxes.insert(
                 spec.id.clone(),
                 BoxRecord {
                     spec,
                     status,
                     box_dir,
-                    tap: None,
-                    veth: None,
-                    nft_table: None,
+                    tap: persisted_net.tap,
+                    veth: persisted_net.veth,
+                    nft_table: persisted_net.nft_table,
+                    dnat_table: persisted_net.dnat_table,
                     log_ring,
                     restart_count: 0,
                     oom_kills: 0,
@@ -359,7 +382,7 @@ impl CaskRuntime {
             .ok_or_else(|| CaskError::BoxNotFound(id.to_string()))
     }
 
-    pub fn mark_box_state(&self, id: &BoxId, state: BoxState, pid: Option<u32>) {
+    pub(crate) fn mark_box_state(&self, id: &BoxId, state: BoxState, pid: Option<u32>) {
         if let Some(mut rec) = self.boxes.get_mut(id) {
             rec.status.state = state;
             if pid.is_some() {
@@ -469,8 +492,8 @@ impl CaskRuntime {
             }
         }
 
-        let backend = self.resolve_backend(spec.backend)?;
-        let (tap, nft_table) = if matches!(
+        let backend = self.resolve_backend_for_spec(&spec)?;
+        let (tap, nft_table, mut applied_dnat_table) = if matches!(
             backend.kind(),
             BackendKind::CloudHypervisor | BackendKind::Firecracker | BackendKind::QemuKvm
         ) {
@@ -480,24 +503,24 @@ impl CaskRuntime {
                 .gateway();
             let planned = NetworkFabric::plan_tap(&spec.id, &spec.network, assigned_ip, gateway_ip);
             // Provision real Linux TAP + bridge + atomic nftables when privileged (`CAP_NET_ADMIN`).
-            let applied_table = if is_root_user() {
+            let (applied_table, applied_dnat) = if is_root_user() {
                 match NetworkFabric::provision_box_network(&spec.network, &planned) {
-                    Ok(plan) => Some(plan.table_name),
+                    Ok(plan) => (Some(plan.table_name), plan.dnat_table_name),
                     Err(e) => {
                         tracing::warn!(
                             box_id = %spec.id,
                             error = %e,
                             "host TAP/nftables provisioning skipped"
                         );
-                        None
+                        (None, None)
                     }
                 }
             } else {
-                None
+                (None, None)
             };
-            (Some(planned), applied_table)
+            (Some(planned), applied_table, applied_dnat)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let log_ring = if self.config.persist_logs || self.config.sync_persist {
@@ -527,8 +550,9 @@ impl CaskRuntime {
             Ok(s) => s,
             Err(e) => {
                 if let Some(ref t) = tap {
-                    if nft_table.is_some() {
-                        let _ = NetworkFabric::teardown_box_network(t, None);
+                    if nft_table.is_some() || applied_dnat_table.is_some() {
+                        let _ =
+                            NetworkFabric::teardown_box_network(t, applied_dnat_table.as_deref());
                     }
                 }
                 return Err(e);
@@ -555,6 +579,7 @@ impl CaskRuntime {
             ) {
                 Ok(plan) => {
                     applied_nft_table = Some(plan.table_name);
+                    applied_dnat_table = plan.dnat_table_name;
                     Some(planned)
                 }
                 Err(e) => {
@@ -590,18 +615,33 @@ impl CaskRuntime {
         if self.config.persist_status {
             let meta_path = box_dir.join("status.json");
             let spec_path = box_dir.join("spec.json");
+            let has_net = tap.is_some()
+                || veth.is_some()
+                || applied_nft_table.is_some()
+                || applied_dnat_table.is_some();
+            let persisted_net = has_net.then(|| PersistedNetwork {
+                tap: tap.clone(),
+                veth: veth.clone(),
+                nft_table: applied_nft_table.clone(),
+                dnat_table: applied_dnat_table.clone(),
+            });
             if self.config.sync_persist {
                 let mut persisted_spec = spec.clone();
                 persisted_spec.env.clear();
                 write_private_json(&meta_path, &serde_json::to_vec(&status)?)?;
                 write_private_json(&spec_path, &serde_json::to_vec(&persisted_spec)?)?;
+                if let Some(ref net) = persisted_net {
+                    write_private_json(&box_dir.join("network.json"), &serde_json::to_vec(net)?)?;
+                }
             } else {
                 let _ = self.janitor.send(JanitorTask::Persist {
                     box_id: spec.id.clone(),
                     meta_path,
                     spec_path,
+                    net_path: has_net.then(|| box_dir.join("network.json")),
                     status: Box::new(status.clone()),
                     spec: Box::new(spec.clone()),
+                    network: persisted_net.map(Box::new),
                 });
             }
         }
@@ -615,6 +655,7 @@ impl CaskRuntime {
                 tap,
                 veth,
                 nft_table: applied_nft_table,
+                dnat_table: applied_dnat_table,
                 log_ring,
                 restart_count: 0,
                 oom_kills: 0,
@@ -645,7 +686,7 @@ impl CaskRuntime {
                 #[cfg(target_os = "linux")]
                 let use_kernel_overlay = spec.modules.cow_rootfs
                     && self
-                        .resolve_backend(spec.backend)
+                        .resolve_backend_for_spec(spec)
                         .is_ok_and(|b| b.kind() == BackendKind::LinuxNamespace)
                     && path.is_dir();
                 #[cfg(not(target_os = "linux"))]
@@ -705,6 +746,47 @@ impl CaskRuntime {
         Ok((box_dir, rootfs_path, control_socket, assigned_ip))
     }
 
+    fn resolve_backend_for_spec(&self, spec: &BoxSpec) -> Result<Arc<dyn BoxBackend>> {
+        if spec.backend != BackendKind::Auto {
+            return self.resolve_backend(spec.backend);
+        }
+        let pick: Arc<dyn BoxBackend> = match &spec.image {
+            ImageSource::DiskImage { kernel, .. } => {
+                let has_kernel = kernel.is_some() || self.config.default_kernel.is_some();
+                if has_kernel && self.cloud_hypervisor.is_available() {
+                    self.cloud_hypervisor.clone()
+                } else if has_kernel && self.firecracker.is_available() {
+                    self.firecracker.clone()
+                } else if self.qemu_kvm.is_available() {
+                    self.qemu_kvm.clone()
+                } else if self.linux_ns.is_available() {
+                    self.linux_ns.clone()
+                } else {
+                    self.native.clone()
+                }
+            }
+            _ => {
+                if self.linux_ns.is_available() {
+                    self.linux_ns.clone()
+                } else {
+                    self.native.clone()
+                }
+            }
+        };
+        if !pick.is_available() {
+            return Err(CaskError::BackendUnavailable {
+                backend: pick.kind().to_string(),
+                reason: format!(
+                    "backend {} is unavailable on {}/{}",
+                    pick.kind(),
+                    self.capabilities.os,
+                    self.capabilities.arch
+                ),
+            });
+        }
+        Ok(pick)
+    }
+
     fn resolve_backend(&self, requested: BackendKind) -> Result<Arc<dyn BoxBackend>> {
         let pick: Arc<dyn BoxBackend> = match requested {
             BackendKind::CloudHypervisor => self.cloud_hypervisor.clone(),
@@ -717,6 +799,8 @@ impl CaskRuntime {
                     self.cloud_hypervisor.clone()
                 } else if self.firecracker.is_available() {
                     self.firecracker.clone()
+                } else if self.linux_ns.is_available() {
+                    self.linux_ns.clone()
                 } else {
                     self.native.clone()
                 }
@@ -760,6 +844,7 @@ impl CaskRuntime {
                     workdir,
                     resources,
                     isolate_net,
+                    seccomp_mode,
                 ) = {
                     let rec = self
                         .boxes
@@ -774,6 +859,7 @@ impl CaskRuntime {
                         rec.spec.workdir.clone(),
                         rec.spec.resources,
                         !rec.spec.network.public_egress,
+                        rec.spec.seccomp_mode,
                     )
                 };
                 #[cfg(not(target_os = "linux"))]
@@ -785,6 +871,7 @@ impl CaskRuntime {
                     &workdir,
                     &resources,
                     isolate_net,
+                    seccomp_mode,
                 );
                 if control_socket.exists() {
                     let mut stream =
@@ -794,7 +881,7 @@ impl CaskRuntime {
                 }
                 #[cfg(target_os = "linux")]
                 if backend_kind == BackendKind::LinuxNamespace {
-                    return LinuxNamespaceBackend::exec_isolated(
+                    return LinuxNamespaceBackend::exec_isolated_with_seccomp(
                         id,
                         live_pid,
                         &box_dir,
@@ -803,6 +890,8 @@ impl CaskRuntime {
                         workdir.as_deref(),
                         &resources,
                         isolate_net,
+                        seccomp_mode,
+                        &[],
                         req,
                     )
                     .await;
@@ -971,15 +1060,8 @@ impl CaskRuntime {
                 Arc::clone(&rec.log_ring),
             )
         });
-        let Some((
-            spec,
-            backend_kind,
-            box_dir,
-            rootfs_path,
-            control_socket,
-            tap,
-            log_ring,
-        )) = existing
+        let Some((spec, backend_kind, box_dir, rootfs_path, control_socket, tap, log_ring)) =
+            existing
         else {
             return self.restore_demand_paged(snapshot_id, id.clone()).await;
         };
@@ -1012,11 +1094,17 @@ impl CaskRuntime {
     }
 
     /// O(1) Copy-on-Write branching of a Box (ideal for instant Database / preview environment cloning).
+    ///
+    /// Note: for `LinuxNamespace` Boxes running with an in-RAM `tmpfs` overlay, branching clones the
+    /// persisted base image (`overlay.lower`) plus any CoW-cloned persistent/direct-block volumes.
     pub async fn branch(
         &self,
         source_id: &BoxId,
         new_id: BoxId,
     ) -> Result<(BoxStatus, CowCloneResult)> {
+        if self.boxes.contains_key(&new_id) {
+            return Err(CaskError::BoxAlreadyExists(new_id.to_string()));
+        }
         let (mut spec, source_rootfs) = {
             let rec = self
                 .boxes
@@ -1028,18 +1116,18 @@ impl CaskRuntime {
         spec.id = new_id.clone();
         spec.network.assigned_ip = None;
 
-        // Pre-clone rootfs via O(1) CoW directly to report exact clone telemetry.
+        // Pre-clone rootfs via O(1) CoW directly into the new Box's directory so that if
+        // `create_and_start` wires an `overlay.lower` reference to it, the directory remains alive
+        // for the full lifetime of the branched Box and is automatically cleaned up on `destroy()`.
         let effective_source = source_rootfs
             .parent()
             .and_then(|box_dir| fs::read_to_string(box_dir.join("overlay.lower")).ok())
             .map(|s| PathBuf::from(s.trim()))
             .filter(|p| p.is_dir())
             .unwrap_or(source_rootfs);
-        let branch_staging = self
-            .config
-            .data_dir
-            .join("boxes")
-            .join(format!("{}.branch", new_id.as_str()));
+        let new_box_dir = self.config.data_dir.join("boxes").join(new_id.as_str());
+        fs::create_dir_all(&new_box_dir)?;
+        let branch_staging = new_box_dir.join("rootfs.branch");
         let clone_res = clone_path(&effective_source, &branch_staging)?;
 
         spec.image = if branch_staging.is_dir() {
@@ -1057,22 +1145,36 @@ impl CaskRuntime {
         // Also CoW-clone any direct block database volumes!
         for vol in &mut spec.volumes {
             if vol.host_path.exists() {
-                let branched_vol = self
-                    .config
-                    .data_dir
-                    .join("boxes")
-                    .join(new_id.as_str())
-                    .join(format!("vol-{}.img", vol.name));
+                let branched_vol = new_box_dir.join(format!("vol-{}.img", vol.name));
                 let _ = clone_path(&vol.host_path, &branched_vol)?;
                 vol.host_path = branched_vol;
             }
         }
 
-        let status = self.create_and_start(spec).await?;
-        if branch_staging.is_dir() {
-            let _ = fs::remove_dir_all(&branch_staging);
-        } else {
-            let _ = fs::remove_file(&branch_staging);
+        let status = match self.create_and_start(spec).await {
+            Ok(st) => st,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&new_box_dir);
+                return Err(err);
+            }
+        };
+
+        // Only remove `branch_staging` if the new Box copied/cloned it elsewhere and does NOT
+        // reference it as its `overlay.lower` directory.
+        let referenced_by_overlay = fs::read_to_string(new_box_dir.join("overlay.lower"))
+            .ok()
+            .is_some_and(|lower| {
+                let lower_path = PathBuf::from(lower.trim());
+                let canonical_stage =
+                    fs::canonicalize(&branch_staging).unwrap_or_else(|_| branch_staging.clone());
+                lower_path == branch_staging || lower_path == canonical_stage
+            });
+        if !referenced_by_overlay {
+            if branch_staging.is_dir() {
+                let _ = fs::remove_dir_all(&branch_staging);
+            } else {
+                let _ = fs::remove_file(&branch_staging);
+            }
         }
 
         Ok((status, clone_res))
@@ -1345,12 +1447,15 @@ impl CaskRuntime {
             }
         }
         if let Some(ref tap) = rec.tap {
-            if rec.nft_table.is_some() {
-                let _ = NetworkFabric::teardown_box_network(tap, None);
+            if rec.nft_table.is_some() || rec.dnat_table.is_some() {
+                let _ = NetworkFabric::teardown_box_network(tap, rec.dnat_table.as_deref());
             }
         }
         if let Some(ref veth) = rec.veth {
             let _ = NetworkFabric::teardown_container_veth(veth);
+            if let Some(ref dnat) = rec.dnat_table {
+                let _ = NetworkFabric::teardown_nftables(dnat);
+            }
         }
         if let Some(ip) = rec.status.ip_address {
             self.ipam.release(&rec.spec.network.network_id, ip);

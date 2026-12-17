@@ -15,6 +15,23 @@
 //! - [`network`] — Lock-free atomic bitmap CIDR IPAM, pure `nftables` TAP fabric, and async L4 wake proxy.
 //! - [`backend`] — Pluggable backends: Cloud Hypervisor, Firecracker, Linux Namespaces/cgroups v2, and Native Sandbox.
 //! - [`pool`] — Sharded warm pools and hot-standby `cask-init` workers for sub-millisecond warm execution.
+//!
+//! ## Quick Example
+//!
+//! ```
+//! # #[cfg(feature = "runtime")]
+//! # {
+//! use cask_runtime::{BackendKind, BoxId, BoxSpec, Profile};
+//!
+//! let spec = BoxSpec::builder(Profile::Web)
+//!     .id(BoxId::new("web-demo").unwrap())
+//!     .backend(BackendKind::Auto)
+//!     .command(["/bin/true"])
+//!     .build()
+//!     .unwrap();
+//! assert_eq!(spec.profile, Profile::Web);
+//! # }
+//! ```
 
 #[cfg(feature = "runtime")]
 pub mod api;

@@ -84,7 +84,12 @@ fn main() {
         .enable_all()
         .build()
         .expect("failed to build cask-init runtime");
-    rt.block_on(async_main(is_pid1, socket_path, #[cfg(target_os = "linux")] vsock_port));
+    rt.block_on(async_main(
+        is_pid1,
+        socket_path,
+        #[cfg(target_os = "linux")]
+        vsock_port,
+    ));
 }
 
 #[cfg(unix)]
@@ -167,14 +172,16 @@ fn run_blocking_control_fd(fd: libc::c_int) {
                             checksum: 0,
                         }
                         .encode_into(&mut resp_hdr);
-                        if write_all_pair_blocking(&mut stream, &resp_hdr, msg.as_bytes()).is_err() {
+                        if write_all_pair_blocking(&mut stream, &resp_hdr, msg.as_bytes()).is_err()
+                        {
                             break;
                         }
                     }
                 }
             }
             OpCode::InjectSecrets => {
-                if let Ok(secrets) = serde_json::from_slice::<BTreeMap<String, String>>(&payload_buf)
+                if let Ok(secrets) =
+                    serde_json::from_slice::<BTreeMap<String, String>>(&payload_buf)
                 {
                     env_map.extend(secrets);
                 }
@@ -287,7 +294,6 @@ async fn async_main(
     socket_path: PathBuf,
     #[cfg(target_os = "linux")] vsock_port: u32,
 ) {
-
     let state = Arc::new(SupervisorState {
         started_at: Instant::now(),
         env: RwLock::new(Arc::new(BTreeMap::new())),
