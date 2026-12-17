@@ -1,14 +1,20 @@
 use crate::backend::{BoxBackend, LaunchContext, StartedBox};
 use crate::error::{CaskError, Result};
+#[cfg(target_os = "linux")]
 use crate::protocol::LogStreamKind;
-use crate::spec::{BackendKind, BoxId, ExecRequest, ExecResult, SeccompMode, VolumeMount};
+use crate::spec::{BackendKind, BoxId, ExecRequest, ExecResult};
+#[cfg(target_os = "linux")]
+use crate::spec::{SeccompMode, VolumeMount};
 use async_trait::async_trait;
+#[cfg(target_os = "linux")]
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::process::Child;

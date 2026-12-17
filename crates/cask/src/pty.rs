@@ -1,9 +1,12 @@
 use crate::error::{CaskError, Result};
 use crate::runtime::CaskRuntime;
 use crate::spec::BoxId;
+#[cfg(target_os = "linux")]
 use std::ffi::CStr;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -106,7 +109,11 @@ impl PtyRunner {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                let _ = libc::ioctl(slave_raw, libc::TIOCSCTTY, 0);
+                #[cfg(target_os = "macos")]
+                let tiocsctty: libc::c_ulong = libc::c_ulong::from(libc::TIOCSCTTY);
+                #[cfg(not(target_os = "macos"))]
+                let tiocsctty = libc::TIOCSCTTY;
+                let _ = libc::ioctl(slave_raw, tiocsctty, 0);
                 libc::dup2(slave_raw, 0);
                 libc::dup2(slave_raw, 1);
                 libc::dup2(slave_raw, 2);
@@ -182,7 +189,11 @@ impl PtyRunner {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                let _ = libc::ioctl(slave_raw, libc::TIOCSCTTY, 0);
+                #[cfg(target_os = "macos")]
+                let tiocsctty: libc::c_ulong = libc::c_ulong::from(libc::TIOCSCTTY);
+                #[cfg(not(target_os = "macos"))]
+                let tiocsctty = libc::TIOCSCTTY;
+                let _ = libc::ioctl(slave_raw, tiocsctty, 0);
                 libc::dup2(slave_raw, 0);
                 libc::dup2(slave_raw, 1);
                 libc::dup2(slave_raw, 2);
