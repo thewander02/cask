@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/thewander02/cask/actions/workflows/ci.yml/badge.svg)](https://github.com/thewander02/cask/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/cask-runtime.svg)](https://crates.io/crates/cask-runtime)
-[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
 
 **Cask** is a standalone, zero-daemon (or optional resident `caskd`), modular hybrid container and microVM runtime written in Rust.
 
@@ -176,9 +176,6 @@ Host: Arch Linux `7.3.6-arch1-2` (`x86_64`), AMD Ryzen 5 5500 (12 threads), 64 G
 
 ## License
 
-Dual-licensed under either of:
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+Attribution is required under Apache-2.0 Section 4: any redistribution or derivative work must preserve the copyright notices, [LICENSE](LICENSE), and [NOTICE](NOTICE) file, and clearly note any modifications made to the files.

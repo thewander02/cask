@@ -42,9 +42,11 @@ jobs:
       - name: Package archive
         shell: bash
         run: |
-          mkdir -p dist
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage/
+          cp LICENSE NOTICE stage/
           ASSET="${{ matrix.bin }}-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
-          tar -czf "dist/${ASSET}" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+          tar -czf "dist/${ASSET}" -C stage "${{ matrix.bin }}" LICENSE NOTICE
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.bin }}-${{ matrix.target }}
