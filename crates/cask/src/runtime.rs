@@ -77,6 +77,72 @@ struct BoxRecord {
     stopping: bool,
 }
 
+enum JanitorTask {
+    Persist {
+        box_id: BoxId,
+        meta_path: PathBuf,
+        spec_path: PathBuf,
+        status: Box<BoxStatus>,
+        spec: Box<BoxSpec>,
+    },
+    RemoveDir {
+        box_id: BoxId,
+        dir: PathBuf,
+    },
+}
+
+fn spawn_janitor_thread() -> std::sync::mpsc::Sender<JanitorTask> {
+    let (tx, rx) = std::sync::mpsc::channel::<JanitorTask>();
+    let _ = std::thread::Builder::new()
+        .name("cask-janitor".to_owned())
+        .spawn(move || {
+            use std::collections::HashSet;
+            let mut batch: Vec<JanitorTask> = Vec::with_capacity(64);
+            let mut destroyed: HashSet<BoxId> = HashSet::new();
+            while let Ok(first) = rx.recv() {
+                batch.clear();
+                destroyed.clear();
+                batch.push(first);
+                while let Ok(next) = rx.try_recv() {
+                    batch.push(next);
+                }
+                for task in &batch {
+                    if let JanitorTask::RemoveDir { box_id, .. } = task {
+                        destroyed.insert(box_id.clone());
+                    }
+                }
+                for task in batch.drain(..) {
+                    match task {
+                        JanitorTask::Persist {
+                            box_id,
+                            meta_path,
+                            spec_path,
+                            status,
+                            mut spec,
+                        } => {
+                            if destroyed.contains(&box_id) {
+                                continue;
+                            }
+                            spec.env.clear();
+                            if let Ok(encoded) = serde_json::to_vec(&status) {
+                                let _ = write_private_json(&meta_path, &encoded);
+                            }
+                            if let Ok(encoded_spec) = serde_json::to_vec(&spec) {
+                                let _ = write_private_json(&spec_path, &encoded_spec);
+                            }
+                        }
+                        JanitorTask::RemoveDir { dir, .. } => {
+                            if dir.exists() {
+                                let _ = fs::remove_dir_all(&dir);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    tx
+}
+
 /// Core Cask runtime orchestrator — completely self-contained, zero external daemon dependencies.
 ///
 /// Unifies websites (`Profile::Web`), databases (`Profile::Database`), full VMs (`Profile::FullVm`),
@@ -95,6 +161,7 @@ pub struct CaskRuntime {
     linux_ns: Arc<LinuxNamespaceBackend>,
     native: Arc<NativeSandboxBackend>,
     boxes: DashMap<BoxId, BoxRecord>,
+    janitor: std::sync::mpsc::Sender<JanitorTask>,
 }
 
 impl CaskRuntime {
@@ -136,6 +203,7 @@ impl CaskRuntime {
             linux_ns,
             native,
             boxes: DashMap::new(),
+            janitor: spawn_janitor_thread(),
         };
         runtime.reconcile_persisted_boxes();
         Ok(runtime)
@@ -517,25 +585,23 @@ impl CaskRuntime {
             exit_code: None,
         };
 
-        // Persist Box metadata (synchronously for CLI durability, or asynchronously off the hot path).
+        // Persist Box metadata (synchronously for CLI durability, or coalesced via background janitor).
         // Strip environment variables before persisting spec.json so secrets are never written to disk.
         if self.config.persist_status {
             let meta_path = box_dir.join("status.json");
             let spec_path = box_dir.join("spec.json");
-            let mut persisted_spec = spec.clone();
-            persisted_spec.env.clear();
             if self.config.sync_persist {
+                let mut persisted_spec = spec.clone();
+                persisted_spec.env.clear();
                 write_private_json(&meta_path, &serde_json::to_vec(&status)?)?;
                 write_private_json(&spec_path, &serde_json::to_vec(&persisted_spec)?)?;
             } else {
-                let status_snapshot = status.clone();
-                tokio::spawn(async move {
-                    if let Ok(encoded) = serde_json::to_vec(&status_snapshot) {
-                        let _ = write_private_json(&meta_path, &encoded);
-                    }
-                    if let Ok(encoded_spec) = serde_json::to_vec(&persisted_spec) {
-                        let _ = write_private_json(&spec_path, &encoded_spec);
-                    }
+                let _ = self.janitor.send(JanitorTask::Persist {
+                    box_id: spec.id.clone(),
+                    meta_path,
+                    spec_path,
+                    status: Box::new(status.clone()),
+                    spec: Box::new(spec.clone()),
                 });
             }
         }
@@ -673,65 +739,75 @@ impl CaskRuntime {
 
     /// Executes a command inside a running Box (works both in-process and across CLI invocations).
     pub async fn exec(&self, id: &BoxId, req: ExecRequest) -> Result<ExecResult> {
-        let (
-            backend_kind,
-            live_pid,
-            box_dir,
-            control_socket,
-            rootfs_path,
-            spec_env,
-            workdir,
-            resources,
-            isolate_net,
-        ) = {
+        let backend_kind = {
             let rec = self
                 .boxes
                 .get(id)
                 .ok_or_else(|| CaskError::BoxNotFound(id.to_string()))?;
-            (
-                rec.status.backend,
-                rec.status.pid,
-                rec.box_dir.clone(),
-                rec.status.control_socket.clone(),
-                rec.status.rootfs_path.clone(),
-                rec.spec.env.clone(),
-                rec.spec.workdir.clone(),
-                rec.spec.resources,
-                !rec.spec.network.public_egress,
-            )
+            rec.status.backend
         };
         let backend = self.resolve_backend(backend_kind)?;
-        #[cfg(not(target_os = "linux"))]
-        let _ = (
-            &live_pid,
-            &box_dir,
-            &rootfs_path,
-            &spec_env,
-            &workdir,
-            &resources,
-            isolate_net,
-        );
+        // Avoid cloning BoxSpec / PathBufs / BTreeMap on the fast in-process happy path.
         match backend.exec(id, req.clone()).await {
             Ok(res) => Ok(res),
-            Err(CaskError::BoxNotFound(_)) if control_socket.exists() => {
-                let mut stream =
-                    crate::protocol::transport::WireClient::connect_uds(&control_socket).await?;
-                NativeSandboxBackend::exec_over_wire(&mut stream, 1, req).await
-            }
-            #[cfg(target_os = "linux")]
-            Err(CaskError::BoxNotFound(_)) if backend_kind == BackendKind::LinuxNamespace => {
-                LinuxNamespaceBackend::exec_isolated(
-                    id,
+            Err(CaskError::BoxNotFound(_)) => {
+                let (
                     live_pid,
+                    box_dir,
+                    control_socket,
+                    rootfs_path,
+                    spec_env,
+                    workdir,
+                    resources,
+                    isolate_net,
+                ) = {
+                    let rec = self
+                        .boxes
+                        .get(id)
+                        .ok_or_else(|| CaskError::BoxNotFound(id.to_string()))?;
+                    (
+                        rec.status.pid,
+                        rec.box_dir.clone(),
+                        rec.status.control_socket.clone(),
+                        rec.status.rootfs_path.clone(),
+                        rec.spec.env.clone(),
+                        rec.spec.workdir.clone(),
+                        rec.spec.resources,
+                        !rec.spec.network.public_egress,
+                    )
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = (
+                    &live_pid,
                     &box_dir,
                     &rootfs_path,
                     &spec_env,
-                    workdir.as_deref(),
+                    &workdir,
                     &resources,
                     isolate_net,
-                    req,
-                )
-                .await
+                );
+                if control_socket.exists() {
+                    let mut stream =
+                        crate::protocol::transport::WireClient::connect_uds(&control_socket)
+                            .await?;
+                    return NativeSandboxBackend::exec_over_wire(&mut stream, 1, req).await;
+                }
+                #[cfg(target_os = "linux")]
+                if backend_kind == BackendKind::LinuxNamespace {
+                    return LinuxNamespaceBackend::exec_isolated(
+                        id,
+                        live_pid,
+                        &box_dir,
+                        &rootfs_path,
+                        &spec_env,
+                        workdir.as_deref(),
+                        &resources,
+                        isolate_net,
+                        req,
+                    )
+                    .await;
+                }
+                Err(CaskError::BoxNotFound(id.to_string()))
             }
             Err(e) => Err(e),
         }
@@ -855,20 +931,83 @@ impl CaskRuntime {
         let mut spec = mapped.metadata.spec.clone();
         spec.id = new_id;
         spec.network.assigned_ip = None;
-        if let Some(snap_rootfs) = &mapped.metadata.rootfs_clone_path {
-            if snap_rootfs.is_dir() {
-                spec.image = ImageSource::RootfsDir {
-                    path: snap_rootfs.clone(),
-                };
-            } else if snap_rootfs.is_file() {
-                spec.image = ImageSource::DiskImage {
-                    path: snap_rootfs.clone(),
-                    kernel: None,
-                    initrd: None,
-                };
+        // Preserve `ImageSource::NativeHost` (enables WarmPool fast-path) when snapshot rootfs is empty.
+        if !matches!(spec.image, ImageSource::NativeHost) {
+            if let Some(snap_rootfs) = &mapped.metadata.rootfs_clone_path {
+                if snap_rootfs.is_dir() {
+                    spec.image = ImageSource::RootfsDir {
+                        path: snap_rootfs.clone(),
+                    };
+                } else if snap_rootfs.is_file() {
+                    spec.image = ImageSource::DiskImage {
+                        path: snap_rootfs.clone(),
+                        kernel: None,
+                        initrd: None,
+                    };
+                }
             }
         }
         let status = self.create_and_start(spec).await?;
+        Ok((status, mapped))
+    }
+
+    /// Wakes a frozen Box in-place from its demand-paged `.casksnap`, reusing its existing
+    /// `box_dir`, `rootfs_path`, `assigned_ip`, and `log_ring` (zero `destroy`/`rm -rf`/`clone_path`).
+    pub async fn restore_demand_paged_in_place(
+        &self,
+        snapshot_id: &str,
+        id: &BoxId,
+    ) -> Result<(BoxStatus, MappedSnapshot)> {
+        let start = Instant::now();
+        let mapped = self.snapshots.restore_demand_paged(snapshot_id)?;
+        let existing = self.boxes.get(id).map(|rec| {
+            (
+                rec.spec.clone(),
+                rec.status.backend,
+                rec.box_dir.clone(),
+                rec.status.rootfs_path.clone(),
+                rec.status.control_socket.clone(),
+                rec.tap.clone(),
+                Arc::clone(&rec.log_ring),
+            )
+        });
+        let Some((
+            spec,
+            backend_kind,
+            box_dir,
+            rootfs_path,
+            control_socket,
+            tap,
+            log_ring,
+        )) = existing
+        else {
+            return self.restore_demand_paged(snapshot_id, id.clone()).await;
+        };
+
+        let backend = self.resolve_backend(backend_kind)?;
+        let ctx = LaunchContext {
+            spec,
+            box_dir,
+            rootfs_path,
+            control_socket,
+            tap,
+            cask_init_bin: self.config.cask_init_bin.clone(),
+            log_ring,
+        };
+        let started = backend.start(ctx).await?;
+        let boot_us = start.elapsed().as_micros() as u64;
+        let status = {
+            let mut rec = self
+                .boxes
+                .get_mut(id)
+                .ok_or_else(|| CaskError::BoxNotFound(id.to_string()))?;
+            rec.status.state = BoxState::Running;
+            rec.status.pid = started.pid;
+            rec.status.started_at_ms = Some(now_ms());
+            rec.status.boot_latency_us = Some(boot_us);
+            rec.status.exit_code = None;
+            rec.status.clone()
+        };
         Ok((status, mapped))
     }
 
@@ -1165,11 +1304,16 @@ impl CaskRuntime {
                 }
             }
         }
-        if let Some(mut rec) = self.boxes.get_mut(id) {
+        let persist_info = if let Some(mut rec) = self.boxes.get_mut(id) {
             rec.status.state = BoxState::Stopped;
             rec.status.exit_code = code;
-            let meta_path = rec.box_dir.join("status.json");
-            if let Ok(encoded) = serde_json::to_vec(&rec.status) {
+            (self.config.persist_status && self.config.sync_persist)
+                .then(|| (rec.box_dir.join("status.json"), rec.status.clone()))
+        } else {
+            None
+        };
+        if let Some((meta_path, status_snapshot)) = persist_info {
+            if let Ok(encoded) = serde_json::to_vec(&status_snapshot) {
                 let _ = fs::write(&meta_path, encoded);
             }
         }
@@ -1183,7 +1327,10 @@ impl CaskRuntime {
         };
         let backend = self.resolve_backend(rec.status.backend)?;
         let _ = backend.destroy(id).await;
-        if rec.status.control_socket.exists() {
+        if rec.spec.modules.vsock_control
+            && rec.status.backend != BackendKind::LinuxNamespace
+            && rec.status.control_socket.exists()
+        {
             if let Ok(mut stream) =
                 crate::protocol::transport::WireClient::connect_uds(&rec.status.control_socket)
                     .await
@@ -1197,16 +1344,6 @@ impl CaskRuntime {
                     .await;
             }
         }
-        if let Some(p) = rec.status.pid {
-            if p > 1 && is_pid_alive(p) {
-                if let Ok(raw_pid) = i32::try_from(p) {
-                    // SAFETY: validated positive non-init PID during explicit Box destruction.
-                    unsafe {
-                        libc::kill(raw_pid, libc::SIGKILL);
-                    }
-                }
-            }
-        }
         if let Some(ref tap) = rec.tap {
             if rec.nft_table.is_some() {
                 let _ = NetworkFabric::teardown_box_network(tap, None);
@@ -1218,8 +1355,15 @@ impl CaskRuntime {
         if let Some(ip) = rec.status.ip_address {
             self.ipam.release(&rec.spec.network.network_id, ip);
         }
-        if rec.box_dir.exists() {
-            let _ = fs::remove_dir_all(&rec.box_dir);
+        if self.config.sync_persist {
+            if rec.box_dir.exists() {
+                let _ = fs::remove_dir_all(&rec.box_dir);
+            }
+        } else {
+            let _ = self.janitor.send(JanitorTask::RemoveDir {
+                box_id: id.clone(),
+                dir: rec.box_dir,
+            });
         }
         Ok(())
     }

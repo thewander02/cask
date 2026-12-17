@@ -90,6 +90,7 @@ impl MetadataService {
                 let Ok((stream, peer)) = listener.accept().await else {
                     break;
                 };
+                let _ = stream.set_nodelay(true);
                 let by_ip = Arc::clone(&by_ip);
                 let by_token = Arc::clone(&by_token);
                 tokio::spawn(async move {
@@ -253,13 +254,14 @@ async fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let header = format!(
+    use std::io::Write as _;
+    let mut resp = Vec::with_capacity(128 + body.len());
+    let _ = write!(
+        resp,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
+    resp.extend_from_slice(body);
+    stream.write_all(&resp).await?;
     stream.flush().await
 }

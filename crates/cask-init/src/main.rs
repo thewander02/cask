@@ -4,10 +4,11 @@ use cask::now_ns;
 use cask::protocol::transport::{VsockListener, DEFAULT_VSOCK_PORT};
 use cask::protocol::transport::{WireServer, WireStream};
 use cask::protocol::wire::{
-    ConfigureNetPayload, ExecPayload, ExecResultPayload, Frame, LogRecord, LogStreamKind,
-    MetricsPayload, OpCode, StartPayload,
+    ConfigureNetPayload, ExecPayload, ExecResultPayload, Frame, FrameHeader, LogStreamKind,
+    MetricsPayload, OpCode, StartPayload, HEADER_LEN,
 };
 use std::collections::BTreeMap;
+use std::io::{IoSlice, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -25,8 +26,7 @@ struct SupervisorState {
     shutdown_notify: Notify,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+fn main() {
     #[cfg(target_os = "linux")]
     let is_pid1 = bootstrap_pid1_if_needed();
     #[cfg(not(target_os = "linux"))]
@@ -35,6 +35,8 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     let mut socket_path = PathBuf::from("/run/cask-init.sock");
     let mut _box_id = String::from("guest");
+    #[cfg(unix)]
+    let mut control_fd: Option<libc::c_int> = None;
     #[cfg(target_os = "linux")]
     let mut vsock_port: u32 = DEFAULT_VSOCK_PORT;
 
@@ -50,6 +52,14 @@ async fn main() {
                     _box_id = val;
                 }
             }
+            #[cfg(unix)]
+            "--control-fd" => {
+                if let Some(val) = args.next() {
+                    if let Ok(fd) = val.parse::<libc::c_int>() {
+                        control_fd = Some(fd);
+                    }
+                }
+            }
             #[cfg(target_os = "linux")]
             "--vsock-port" => {
                 if let Some(val) = args.next() {
@@ -61,6 +71,222 @@ async fn main() {
             _ => {}
         }
     }
+
+    // Ultra-low-latency zero-Tokio fast path for pre-connected socketpair standby workers:
+    // eliminates epoll_wait, EAGAIN, tokio::select!, and tokio::process SIGCHLD/epoll_ctl churn.
+    #[cfg(unix)]
+    if let Some(fd) = control_fd {
+        run_blocking_control_fd(fd);
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build cask-init runtime");
+    rt.block_on(async_main(is_pid1, socket_path, #[cfg(target_os = "linux")] vsock_port));
+}
+
+#[cfg(unix)]
+fn run_blocking_control_fd(fd: libc::c_int) {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+
+    // SAFETY: parent passed an owned connected AF_UNIX socketpair descriptor via `--control-fd`.
+    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let started_at = Instant::now();
+    let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    let mut payload_buf: Vec<u8> = Vec::with_capacity(4096);
+
+    loop {
+        if stream.read_exact(&mut hdr_buf).is_err() {
+            break;
+        }
+        let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+            break;
+        };
+        let plen = hdr.payload_len as usize;
+        payload_buf.clear();
+        if plen > 0 {
+            payload_buf.resize(plen, 0);
+            if stream.read_exact(&mut payload_buf).is_err() {
+                break;
+            }
+        }
+        match hdr.op {
+            OpCode::Ping => {
+                let mut resp_hdr = [0u8; HEADER_LEN];
+                FrameHeader {
+                    op: OpCode::Pong,
+                    flags: 0,
+                    stream_id: hdr.stream_id,
+                    payload_len: plen as u32,
+                    checksum: 0,
+                }
+                .encode_into(&mut resp_hdr);
+                let ok = if plen == 0 {
+                    stream.write_all(&resp_hdr).is_ok()
+                } else {
+                    write_all_pair_blocking(&mut stream, &resp_hdr, &payload_buf).is_ok()
+                };
+                if !ok {
+                    break;
+                }
+            }
+            OpCode::Exec => {
+                let start = Instant::now();
+                let res = match ExecPayload::decode_binary(&payload_buf) {
+                    Ok(payload) => run_exec_blocking(&payload, &env_map, start),
+                    Err(e) => Err(e),
+                };
+                match res {
+                    Ok(exec_res) => {
+                        let encoded = exec_res.encode_binary();
+                        let mut resp_hdr = [0u8; HEADER_LEN];
+                        FrameHeader {
+                            op: OpCode::ExecResult,
+                            flags: 0,
+                            stream_id: hdr.stream_id,
+                            payload_len: encoded.len() as u32,
+                            checksum: 0,
+                        }
+                        .encode_into(&mut resp_hdr);
+                        if write_all_pair_blocking(&mut stream, &resp_hdr, &encoded).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let mut resp_hdr = [0u8; HEADER_LEN];
+                        FrameHeader {
+                            op: OpCode::Error,
+                            flags: 0,
+                            stream_id: hdr.stream_id,
+                            payload_len: msg.len() as u32,
+                            checksum: 0,
+                        }
+                        .encode_into(&mut resp_hdr);
+                        if write_all_pair_blocking(&mut stream, &resp_hdr, msg.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            OpCode::InjectSecrets => {
+                if let Ok(secrets) = serde_json::from_slice::<BTreeMap<String, String>>(&payload_buf)
+                {
+                    env_map.extend(secrets);
+                }
+                let mut resp_hdr = [0u8; HEADER_LEN];
+                FrameHeader {
+                    op: OpCode::Ready,
+                    flags: 0,
+                    stream_id: hdr.stream_id,
+                    payload_len: 0,
+                    checksum: 0,
+                }
+                .encode_into(&mut resp_hdr);
+                if stream.write_all(&resp_hdr).is_err() {
+                    break;
+                }
+            }
+            OpCode::MetricsReq => {
+                let metrics = MetricsPayload {
+                    uptime_ms: started_at.elapsed().as_millis() as u64,
+                    rss_bytes: read_self_rss_bytes(),
+                    cpu_user_us: 0,
+                    cpu_sys_us: 0,
+                    active_children: 0,
+                };
+                if let Ok(body) = serde_json::to_vec(&metrics) {
+                    let mut resp_hdr = [0u8; HEADER_LEN];
+                    FrameHeader {
+                        op: OpCode::MetricsResp,
+                        flags: 0,
+                        stream_id: hdr.stream_id,
+                        payload_len: body.len() as u32,
+                        checksum: 0,
+                    }
+                    .encode_into(&mut resp_hdr);
+                    if write_all_pair_blocking(&mut stream, &resp_hdr, &body).is_err() {
+                        break;
+                    }
+                }
+            }
+            OpCode::Shutdown => break,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_all_pair_blocking<W: std::io::Write>(
+    w: &mut W,
+    a: &[u8],
+    b: &[u8],
+) -> std::io::Result<()> {
+    let mut a_off = 0usize;
+    let mut b_off = 0usize;
+    while a_off < a.len() || b_off < b.len() {
+        let n = if a_off < a.len() && b_off < b.len() {
+            w.write_vectored(&[IoSlice::new(&a[a_off..]), IoSlice::new(&b[b_off..])])?
+        } else if a_off < a.len() {
+            w.write(&a[a_off..])?
+        } else {
+            w.write(&b[b_off..])?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write_vectored returned 0",
+            ));
+        }
+        let a_rem = a.len() - a_off;
+        if n <= a_rem {
+            a_off += n;
+        } else {
+            a_off = a.len();
+            b_off += n - a_rem;
+        }
+    }
+    Ok(())
+}
+
+fn run_exec_blocking(
+    payload: &ExecPayload,
+    base_env: &BTreeMap<String, String>,
+    start: Instant,
+) -> cask::Result<ExecResultPayload> {
+    let Some(program) = payload.command.first() else {
+        return Err(cask::CaskError::InvalidSpec(
+            "empty exec command".to_owned(),
+        ));
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&payload.command[1..])
+        .envs(base_env.iter())
+        .envs(&payload.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(wd) = &payload.workdir {
+        cmd.current_dir(wd);
+    }
+    let out = cmd.output()?;
+    Ok(ExecResultPayload {
+        exit_code: out.status.code().unwrap_or(-1),
+        stdout: out.stdout,
+        stderr: out.stderr,
+        duration_us: start.elapsed().as_micros() as u64,
+    })
+}
+
+async fn async_main(
+    is_pid1: bool,
+    socket_path: PathBuf,
+    #[cfg(target_os = "linux")] vsock_port: u32,
+) {
 
     let state = Arc::new(SupervisorState {
         started_at: Instant::now(),
@@ -260,7 +486,7 @@ where
                     }
                     OpCode::Exec => {
                         let payload = ExecPayload::decode_binary(&frame.payload)?;
-                        match run_exec(payload, &state).await {
+                        match run_exec(&payload, &state) {
                             Ok(res) => {
                                 stream
                                     .send_frame(&Frame::new(
@@ -392,19 +618,15 @@ where
 {
     tokio::spawn(async move {
         let mut buf = [0u8; 8192];
-        let mut enc = BytesMut::with_capacity(8208);
         while let Ok(n) = reader.read(&mut buf).await {
             if n == 0 {
                 break;
             }
-            enc.clear();
-            let rec = LogRecord {
-                timestamp_ns: now_ns(),
-                stream: kind,
-                payload: Bytes::copy_from_slice(&buf[..n]),
-            };
-            rec.encode_into(&mut enc);
-            let frame = Frame::new(OpCode::LogFrame, 0, enc.split().freeze());
+            let mut payload = BytesMut::with_capacity(9 + n);
+            payload.extend_from_slice(&now_ns().to_le_bytes());
+            payload.extend_from_slice(&[kind as u8]);
+            payload.extend_from_slice(&buf[..n]);
+            let frame = Frame::new(OpCode::LogFrame, 0, payload.freeze());
             if tx.send(frame).await.is_err() {
                 break;
             }
@@ -412,40 +634,14 @@ where
     });
 }
 
-async fn run_exec(
-    payload: ExecPayload,
-    state: &SupervisorState,
-) -> cask::Result<ExecResultPayload> {
+fn run_exec(payload: &ExecPayload, state: &SupervisorState) -> cask::Result<ExecResultPayload> {
     let start = Instant::now();
-    let Some(program) = payload.command.first() else {
-        return Err(cask::CaskError::InvalidSpec(
-            "empty exec command".to_owned(),
-        ));
-    };
-    let args = &payload.command[1..];
     let base_env = state
         .env
         .read()
         .map_or_else(|_| Arc::new(BTreeMap::new()), |g| Arc::clone(&g));
-
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .envs(base_env.iter())
-        .envs(&payload.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(wd) = &payload.workdir {
-        cmd.current_dir(wd);
-    }
-
-    let out = cmd.output().await?;
-    Ok(ExecResultPayload {
-        exit_code: out.status.code().unwrap_or(-1),
-        stdout: out.stdout,
-        stderr: out.stderr,
-        duration_us: start.elapsed().as_micros() as u64,
-    })
+    // Direct synchronous posix_spawn/output avoids tokio::process epoll_ctl + SIGCHLD self-pipe tail latency.
+    run_exec_blocking(payload, &base_env, start)
 }
 
 fn read_self_rss_bytes() -> u64 {
@@ -920,9 +1116,10 @@ fn spawn_virtio_serial_listener(state: Arc<SupervisorState>) {
                         std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
                         std::task::Poll::Pending => return std::task::Poll::Pending,
                     };
-                    let unfilled = buf.initialize_unfilled();
+                    // SAFETY: reading directly into uninitialized buffer avoids 64 KiB memset(0) per poll.
+                    let unfilled = unsafe { buf.unfilled_mut() };
                     match guard.try_io(|inner| {
-                        // SAFETY: reading from non-blocking virtio-serial character device fd.
+                        // SAFETY: reading directly into uninitialized buffer avoids 64 KiB memset(0) per poll.
                         let n = unsafe {
                             libc::read(
                                 inner.as_raw_fd(),
@@ -937,6 +1134,10 @@ fn spawn_virtio_serial_listener(state: Arc<SupervisorState>) {
                         }
                     }) {
                         Ok(Ok(n)) => {
+                            // SAFETY: kernel initialized the first `n` bytes of `unfilled`.
+                            unsafe {
+                                buf.assume_init(n);
+                            }
                             buf.advance(n);
                             return std::task::Poll::Ready(Ok(()));
                         }

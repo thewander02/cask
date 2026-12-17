@@ -1,5 +1,5 @@
 use crate::error::{CaskError, Result};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -192,6 +192,17 @@ impl Frame {
         Ok(())
     }
 
+    /// Peeks the total encoded byte length (`HEADER_LEN + payload_len`) if a complete header
+    /// is available in `src`, allowing callers to reserve exact capacity upfront.
+    #[inline]
+    pub fn peek_total_len(src: &[u8]) -> Result<Option<usize>> {
+        if src.len() < HEADER_LEN {
+            return Ok(None);
+        }
+        let header = FrameHeader::decode(&src[..HEADER_LEN])?;
+        Ok(Some(HEADER_LEN + header.payload_len as usize))
+    }
+
     /// Attempts to decode a complete frame from `src` in-place, returning `Ok(None)` if more bytes are needed.
     #[inline]
     pub fn decode_from(src: &mut BytesMut) -> Result<Option<Self>> {
@@ -199,12 +210,18 @@ impl Frame {
             return Ok(None);
         }
         let header = FrameHeader::decode(&src[..HEADER_LEN])?;
-        let total = HEADER_LEN + header.payload_len as usize;
+        let payload_len = header.payload_len as usize;
+        let total = HEADER_LEN + payload_len;
         if src.len() < total {
             return Ok(None);
         }
-        let mut raw = src.split_to(total);
-        let payload = raw.split_off(HEADER_LEN).freeze();
+        let payload = if payload_len == 0 {
+            src.advance(HEADER_LEN);
+            Bytes::new()
+        } else {
+            let mut raw = src.split_to(total);
+            raw.split_off(HEADER_LEN).freeze()
+        };
         if (header.flags & FLAG_CRC32C) != 0 {
             let actual = crc32fast::hash(&payload);
             if actual != header.checksum {

@@ -138,7 +138,7 @@ impl OciStore {
                 fs::create_dir_all(parent)?;
             }
         }
-        let file = File::create(out_path)?;
+        let file = std::io::BufWriter::with_capacity(256 * 1024, File::create(out_path)?);
         let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
         let mut tar = tar::Builder::new(gz);
         tar.follow_symlinks(false);
@@ -255,14 +255,17 @@ impl OciStore {
         let manifest: OciManifest = serde_json::from_slice(&manifest_raw)?;
 
         let image_key = ContentStore::hash_bytes(&manifest_raw);
-        let rootfs_dir = self.root.join("images").join(&image_key).join("rootfs");
         let meta_path = self.root.join("meta").join(format!("{image_key}.json"));
 
-        if meta_path.exists() && rootfs_dir.exists() {
-            let meta_raw = fs::read(&meta_path)?;
-            let resolved: ResolvedOciImage = serde_json::from_slice(&meta_raw)?;
-            self.cache.insert(reference.to_owned(), resolved.clone());
-            return Ok(resolved);
+        if meta_path.exists() {
+            if let Ok(meta_raw) = fs::read(&meta_path) {
+                if let Ok(resolved) = serde_json::from_slice::<ResolvedOciImage>(&meta_raw) {
+                    if resolved.rootfs_path.exists() {
+                        self.cache.insert(reference.to_owned(), resolved.clone());
+                        return Ok(resolved);
+                    }
+                }
+            }
         }
 
         let config_blob = resolve_oci_blob(layout_dir, &manifest.config.digest)?;
@@ -298,17 +301,15 @@ impl OciStore {
             prev_chain_dir = Some(layer_cache_dir);
         }
 
-        if let Some(parent) = rootfs_dir.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if rootfs_dir.exists() {
-            fs::remove_dir_all(&rootfs_dir)?;
-        }
-        if let Some(final_chain) = prev_chain_dir {
-            let _ = clone_path(&final_chain, &rootfs_dir)?;
+        // Reference the immutable content-addressed `final_chain` directly (zero redundant
+        // second full-tree CoW clone; each Box gets its own writable clone/overlay on launch).
+        let final_rootfs_dir = if let Some(final_chain) = prev_chain_dir {
+            final_chain
         } else {
-            fs::create_dir_all(&rootfs_dir)?;
-        }
+            let empty_dir = self.root.join("images").join(&image_key).join("rootfs");
+            fs::create_dir_all(&empty_dir)?;
+            empty_dir
+        };
 
         let mut env_map = BTreeMap::new();
         for pair in img_cfg.config.env.unwrap_or_default() {
@@ -320,7 +321,7 @@ impl OciStore {
         let resolved = ResolvedOciImage {
             reference: reference.to_owned(),
             digest: image_key,
-            rootfs_path: rootfs_dir,
+            rootfs_path: final_rootfs_dir,
             entrypoint: img_cfg.config.entrypoint.unwrap_or_default(),
             cmd: img_cfg.config.cmd.unwrap_or_default(),
             env: env_map,
@@ -348,7 +349,7 @@ impl OciStore {
                 fs::remove_dir_all(&staging)?;
             }
             fs::create_dir_all(&staging)?;
-            let file = File::open(tarball_path)?;
+            let file = std::io::BufReader::with_capacity(256 * 1024, File::open(tarball_path)?);
             unpack_tar_safely(file, &staging)?;
             if layout_dir.exists() {
                 fs::remove_dir_all(&layout_dir)?;
@@ -490,7 +491,7 @@ fn resolve_oci_blob(layout_dir: &Path, digest: &str) -> Result<PathBuf> {
 const MAX_OCI_LAYER_UNPACK_BYTES: u64 = 512 * 1024 * 1024;
 
 fn unpack_layer(blob_path: &Path, media_type: &str, dest: &Path) -> Result<()> {
-    let file = File::open(blob_path)?;
+    let file = std::io::BufReader::with_capacity(256 * 1024, File::open(blob_path)?);
     if media_type.contains("gzip") {
         let decoder = GzDecoder::new(file);
         unpack_tar_safely(decoder, dest)

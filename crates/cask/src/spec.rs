@@ -66,6 +66,16 @@ pub enum Profile {
 }
 
 impl Profile {
+    /// Returns the static string name for this profile without heap allocation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Database => "database",
+            Self::FullVm => "full-vm",
+            Self::Builder => "builder",
+        }
+    }
+
     /// Returns the default modular capability set tailored to this workload profile.
     pub const fn default_modules(self) -> ModuleSet {
         match self {

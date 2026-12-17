@@ -857,15 +857,15 @@ impl DockerIgnore {
             return false;
         }
         let norm = rel_path.trim_start_matches("./").trim_start_matches('/');
+        let base = norm.rsplit('/').next().unwrap_or(norm);
         let mut ignored = false;
         for (is_negated, pat) in &self.rules {
             let pat_clean = pat.trim_end_matches('/');
-            if glob_match(pat_clean, norm)
-                || norm.starts_with(&format!("{pat_clean}/"))
-                || norm
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|base| glob_match(pat_clean, base))
+            let prefix_dir_match = norm.starts_with(pat_clean)
+                && norm.as_bytes().get(pat_clean.len()) == Some(&b'/');
+            if prefix_dir_match
+                || glob_match(pat_clean, norm)
+                || glob_match(pat_clean, base)
             {
                 ignored = !*is_negated;
             }
@@ -875,15 +875,15 @@ impl DockerIgnore {
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == b'*' {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
@@ -895,7 +895,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -1067,17 +1067,49 @@ fn hash_path_blake3_filtered(
     context_root: &Path,
     ignore: Option<&DockerIgnore>,
 ) -> Result<String> {
-    let mut h = Hasher::new();
-    hash_path_recursive(path, path, context_root, ignore, &mut h)?;
-    Ok(h.finalize().to_hex().to_string())
+    use rayon::prelude::*;
+    use std::io::Read as _;
+
+    let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    collect_paths_for_hash(path, context_root, ignore, &mut entries)?;
+    let hashes: Vec<(PathBuf, Option<blake3::Hash>)> = entries
+        .into_par_iter()
+        .map_init(
+            || vec![0u8; 64 * 1024],
+            |buf, (cur, is_file)| -> Result<(PathBuf, Option<blake3::Hash>)> {
+                let rel = cur.strip_prefix(path).unwrap_or(&cur).to_path_buf();
+                if !is_file {
+                    return Ok((rel, None));
+                }
+                let mut f = fs::File::open(&cur)?;
+                let mut fh = Hasher::new();
+                loop {
+                    let n = f.read(buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    fh.update(&buf[..n]);
+                }
+                Ok((rel, Some(fh.finalize())))
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut root_hasher = Hasher::new();
+    for (rel, file_hash) in hashes {
+        root_hasher.update(rel.to_string_lossy().as_bytes());
+        if let Some(fh) = file_hash {
+            root_hasher.update(fh.as_bytes());
+        }
+    }
+    Ok(root_hasher.finalize().to_hex().to_string())
 }
 
-fn hash_path_recursive(
-    root: &Path,
+fn collect_paths_for_hash(
     cur: &Path,
     context_root: &Path,
     ignore: Option<&DockerIgnore>,
-    h: &mut Hasher,
+    out: &mut Vec<(PathBuf, bool)>,
 ) -> Result<()> {
     if let Some(ig) = ignore {
         if let Ok(rel_ctx) = cur.strip_prefix(context_root) {
@@ -1087,20 +1119,21 @@ fn hash_path_recursive(
             }
         }
     }
-    let rel = cur.strip_prefix(root).unwrap_or(cur);
-    h.update(rel.to_string_lossy().as_bytes());
-    if cur.is_dir() {
-        let mut entries: Vec<PathBuf> = fs::read_dir(cur)?
+    let meta = fs::symlink_metadata(cur)?;
+    if meta.is_dir() {
+        out.push((cur.to_path_buf(), false));
+        let mut children: Vec<PathBuf> = fs::read_dir(cur)?
             .filter_map(std::result::Result::ok)
             .map(|e| e.path())
             .collect();
-        entries.sort();
-        for p in entries {
-            hash_path_recursive(root, &p, context_root, ignore, h)?;
+        children.sort();
+        for p in children {
+            collect_paths_for_hash(&p, context_root, ignore, out)?;
         }
-    } else if cur.is_file() {
-        let data = fs::read(cur)?;
-        h.update(&data);
+    } else if meta.is_file() {
+        out.push((cur.to_path_buf(), true));
+    } else {
+        out.push((cur.to_path_buf(), false));
     }
     Ok(())
 }

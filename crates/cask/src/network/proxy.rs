@@ -59,10 +59,13 @@ impl WakeProxy {
                         let active = Arc::clone(&active);
                         let total = Arc::clone(&total);
                         tokio::spawn(async move {
+                            let _ = inbound.set_nodelay(true);
                             active.fetch_add(1, Ordering::Relaxed);
                             total.fetch_add(1, Ordering::Relaxed);
                             if let Ok(target) = cb().await {
-                                if let Ok(mut outbound) = TcpStream::connect(target.upstream).await {
+                                if let Ok(mut outbound) = TcpStream::connect(target.upstream).await
+                                {
+                                    let _ = outbound.set_nodelay(true);
                                     let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
                                 }
                             }

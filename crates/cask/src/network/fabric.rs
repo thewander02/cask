@@ -425,50 +425,75 @@ impl NetworkFabric {
 
     /// Creates a `veth` pair, attaches the host end to the tenant bridge, moves the peer into
     /// container `pid`'s network namespace as `eth0`, configures IP + default route, and applies tenant `nftables`.
+    /// Batches host and namespace `ip` operations into 2 `ip -batch` calls (down from 14 spawns)
+    /// and caches existing bridges and identical tenant nftables rulesets.
     #[cfg(target_os = "linux")]
     pub fn provision_container_veth(
         pid: u32,
         network: &NetworkSpec,
         veth: &VethPairSpec,
     ) -> Result<NftablesPlan> {
+        static BRIDGES_READY: std::sync::OnceLock<dashmap::DashSet<String>> =
+            std::sync::OnceLock::new();
+        static NFT_CACHE: std::sync::OnceLock<dashmap::DashMap<String, String>> =
+            std::sync::OnceLock::new();
+
         validate_iface_name(&veth.host_veth)?;
         validate_iface_name(&veth.peer_veth)?;
         validate_iface_name(&veth.bridge_name)?;
 
-        Self::ensure_bridge(&veth.bridge_name, veth.gateway_ip, veth.prefix_len)?;
-        let _ = run_ip(&["link", "del", &veth.host_veth]);
-        run_ip(&[
-            "link",
-            "add",
-            &veth.host_veth,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            &veth.peer_veth,
-        ])?;
-        if let Err(err) = (|| -> Result<()> {
-            run_ip(&["link", "set", &veth.host_veth, "master", &veth.bridge_name])?;
-            run_ip(&["link", "set", &veth.host_veth, "up"])?;
-            let pid_str = pid.to_string();
-            run_ip(&["link", "set", &veth.peer_veth, "netns", &pid_str])?;
-            let addr_cidr = format!("{}/{}", veth.guest_ip, veth.prefix_len);
-            let gw_str = veth.gateway_ip.to_string();
-            run_nsenter_ip(pid, &["link", "set", &veth.peer_veth, "name", "eth0"])?;
-            run_nsenter_ip(pid, &["addr", "add", &addr_cidr, "dev", "eth0"])?;
-            run_nsenter_ip(pid, &["link", "set", "eth0", "up"])?;
-            run_nsenter_ip(pid, &["link", "set", "lo", "up"])?;
-            let _ = run_nsenter_ip(pid, &["route", "replace", "default", "via", &gw_str]);
-            Ok(())
-        })() {
+        let bridges = BRIDGES_READY.get_or_init(dashmap::DashSet::new);
+        let bridge_key = format!(
+            "{}:{}/{}",
+            veth.bridge_name, veth.gateway_ip, veth.prefix_len
+        );
+        if !bridges.contains(&bridge_key) {
+            Self::ensure_bridge(&veth.bridge_name, veth.gateway_ip, veth.prefix_len)?;
+            bridges.insert(bridge_key);
+        }
+
+        let host_batch = format!(
+            "link add {} type veth peer name {}\n\
+             link set {} master {}\n\
+             link set {} up\n\
+             link set {} netns {}\n",
+            veth.host_veth,
+            veth.peer_veth,
+            veth.host_veth,
+            veth.bridge_name,
+            veth.host_veth,
+            veth.peer_veth,
+            pid,
+        );
+        if run_ip_batch(&host_batch).is_err() {
+            let _ = run_ip(&["link", "del", &veth.host_veth]);
+            run_ip_batch(&host_batch)?;
+        }
+
+        let ns_batch = format!(
+            "link set {} name eth0\n\
+             addr add {}/{} dev eth0\n\
+             link set eth0 up\n\
+             link set lo up\n\
+             route replace default via {}\n",
+            veth.peer_veth, veth.guest_ip, veth.prefix_len, veth.gateway_ip,
+        );
+        if let Err(err) = run_nsenter_ip_batch(pid, &ns_batch) {
             let _ = run_ip(&["link", "del", &veth.host_veth]);
             return Err(err);
         }
 
         let plan = Self::plan_tenant_veth_nftables(network, veth);
-        if let Err(err) = Self::apply_nftables(&plan) {
-            let _ = run_ip(&["link", "del", &veth.host_veth]);
-            return Err(err);
+        let nft_cache = NFT_CACHE.get_or_init(dashmap::DashMap::new);
+        let already_applied = nft_cache
+            .get(&plan.table_name)
+            .is_some_and(|r| *r == plan.ruleset);
+        if !already_applied {
+            if let Err(err) = Self::apply_nftables(&plan) {
+                let _ = run_ip(&["link", "del", &veth.host_veth]);
+                return Err(err);
+            }
+            nft_cache.insert(plan.table_name.clone(), plan.ruleset.clone());
         }
         Ok(plan)
     }
@@ -550,22 +575,46 @@ fn run_ip(args: &[&str]) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_nsenter_ip(pid: u32, ip_args: &[&str]) -> Result<()> {
-    let mut args = vec![
-        "-t".to_owned(),
-        pid.to_string(),
-        "-n".to_owned(),
-        "ip".to_owned(),
-    ];
-    args.extend(ip_args.iter().map(|s| (*s).to_owned()));
-    let out = std::process::Command::new("nsenter")
-        .args(&args)
-        .output()
-        .map_err(|e| CaskError::Network(format!("failed to spawn nsenter ip: {e}")))?;
+fn run_ip_batch(script: &str) -> Result<()> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| CaskError::Network(format!("failed to spawn ip -batch: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         return Err(CaskError::Network(format!(
-            "nsenter {} failed: {}",
-            args.join(" "),
+            "ip -batch failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_nsenter_ip_batch(pid: u32, script: &str) -> Result<()> {
+    use std::io::Write as _;
+    let pid_str = pid.to_string();
+    let mut child = std::process::Command::new("nsenter")
+        .args(["-t", &pid_str, "-n", "ip", "-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| CaskError::Network(format!("failed to spawn nsenter ip -batch: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(CaskError::Network(format!(
+            "nsenter ip -batch failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }

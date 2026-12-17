@@ -29,14 +29,13 @@ pub struct CowCloneResult {
 /// - Automatically falls back to a fast recursive copy if the filesystem rejects CoW.
 pub fn clone_path(src: &Path, dst: &Path) -> Result<CowCloneResult> {
     let start = Instant::now();
-    if !src.exists() {
-        return Err(CaskError::storage(src, "clone source does not exist"));
-    }
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    if dst.exists() {
-        if dst.is_dir() {
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if dst_meta.is_dir() {
             fs::remove_dir_all(dst)?;
         } else {
             fs::remove_file(dst)?;
@@ -55,14 +54,23 @@ pub fn clone_path(src: &Path, dst: &Path) -> Result<CowCloneResult> {
 
     #[cfg(target_os = "linux")]
     {
-        if linux_reflink_tree(src, dst).is_ok() {
-            return Ok(CowCloneResult {
-                method: CowMethod::LinuxFiclone,
-                duration_us: start.elapsed().as_micros() as u64,
-            });
+        match linux_reflink_tree(src, dst) {
+            Ok(()) => {
+                return Ok(CowCloneResult {
+                    method: CowMethod::LinuxFiclone,
+                    duration_us: start.elapsed().as_micros() as u64,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CaskError::storage(src, "clone source does not exist"));
+            }
+            Err(_) => {}
         }
     }
 
+    if !src.exists() {
+        return Err(CaskError::storage(src, "clone source does not exist"));
+    }
     portable_copy_tree(src, dst)?;
     Ok(CowCloneResult {
         method: CowMethod::PortableFallback,
@@ -127,12 +135,57 @@ fn apfs_clonefile(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+#[cfg(target_os = "linux")]
+fn linux_reflink_file_at(
+    src_dir_fd: libc::c_int,
+    dst_dir_fd: libc::c_int,
+    name: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    // SAFETY: valid directory FDs and NUL-terminated entry name passed to Linux openat/fstat/ioctl.
+    unsafe {
+        let src_fd = libc::openat(
+            src_dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if src_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        let mode = if libc::fstat(src_fd, &raw mut st) == 0 {
+            st.st_mode & 0o7777
+        } else {
+            0o644
+        };
+        let dst_fd = libc::openat(
+            dst_dir_fd,
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            mode,
+        );
+        if dst_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(src_fd);
+            return Err(err);
+        }
+        let rc = libc::ioctl(dst_fd, FICLONE, src_fd);
+        libc::close(src_fd);
+        libc::close(dst_fd);
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            libc::unlinkat(dst_dir_fd, name.as_ptr(), 0);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn linux_reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
-
-    // Linux `FICLONE` ioctl number: `_IOW(0x94, 9, int)` = 0x4004_9409
-    const FICLONE: libc::c_ulong = 0x4004_9409;
 
     let src_file = File::open(src)?;
     let mode = src_file.metadata()?.mode() & 0o7777;
@@ -153,8 +206,218 @@ fn linux_reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_reflink_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn linux_reflink_dir_fd(src_dir_fd: libc::c_int, dst_dir_fd: libc::c_int) -> std::io::Result<()> {
     use rayon::prelude::*;
+    use std::ffi::{CStr, CString};
+
+    // Clone directory entries via raw `fdopendir`/`readdir` + `openat`/`mkdirat` (zero PathBuf
+    // allocations, zero full-path dentry walks). Files in the SAME directory run sequentially on
+    // one thread to avoid 12-thread VFS `i_rwsem` / Btrfs delayed-inode contention; subdirectories
+    // are cloned in parallel across cores!
+    let dup_fd = unsafe { libc::fcntl(src_dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+
+    let mut reg_files: Vec<CString> = Vec::new();
+    let mut subdirs: Vec<(libc::c_int, libc::c_int)> = Vec::new();
+    let mut link_buf = [0u8; 4096];
+    let mut iter_err: Option<std::io::Error> = None;
+
+    loop {
+        // SAFETY: `dirp` is a valid DIR* owned exclusively by this function.
+        let dent = unsafe { libc::readdir(dirp) };
+        if dent.is_null() {
+            break;
+        }
+        let name_cstr = unsafe { CStr::from_ptr((*dent).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let mut dtype = unsafe { (*dent).d_type };
+        if dtype == libc::DT_UNKNOWN {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    src_dir_fd,
+                    name_cstr.as_ptr(),
+                    &raw mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == 0
+            {
+                dtype = match st.st_mode & libc::S_IFMT {
+                    libc::S_IFREG => libc::DT_REG,
+                    libc::S_IFDIR => libc::DT_DIR,
+                    libc::S_IFLNK => libc::DT_LNK,
+                    _ => libc::DT_UNKNOWN,
+                };
+            }
+        }
+        match dtype {
+            libc::DT_REG => {
+                if let Ok(owned) = CString::new(name_bytes) {
+                    reg_files.push(owned);
+                }
+            }
+            libc::DT_LNK => {
+                let n = unsafe {
+                    libc::readlinkat(
+                        src_dir_fd,
+                        name_cstr.as_ptr(),
+                        link_buf.as_mut_ptr().cast(),
+                        link_buf.len() - 1,
+                    )
+                };
+                if n < 0 {
+                    iter_err = Some(std::io::Error::last_os_error());
+                    break;
+                }
+                let n = n as usize;
+                link_buf[n] = 0;
+                if unsafe {
+                    libc::symlinkat(
+                        link_buf.as_ptr().cast(),
+                        dst_dir_fd,
+                        name_cstr.as_ptr(),
+                    )
+                } != 0
+                {
+                    iter_err = Some(std::io::Error::last_os_error());
+                    break;
+                }
+            }
+            libc::DT_DIR => {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let mode = if unsafe {
+                    libc::fstatat(
+                        src_dir_fd,
+                        name_cstr.as_ptr(),
+                        &raw mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                {
+                    (st.st_mode & 0o7777) | 0o700
+                } else {
+                    0o755
+                };
+                if unsafe { libc::mkdirat(dst_dir_fd, name_cstr.as_ptr(), mode) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::AlreadyExists {
+                        iter_err = Some(err);
+                        break;
+                    }
+                }
+                let child_src = unsafe {
+                    libc::openat(
+                        src_dir_fd,
+                        name_cstr.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if child_src < 0 {
+                    iter_err = Some(std::io::Error::last_os_error());
+                    break;
+                }
+                let child_dst = unsafe {
+                    libc::openat(
+                        dst_dir_fd,
+                        name_cstr.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if child_dst < 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { libc::close(child_src) };
+                    iter_err = Some(err);
+                    break;
+                }
+                subdirs.push((child_src, child_dst));
+            }
+            _ => {
+                let _ = CString::new(name_bytes);
+                iter_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "unsupported file type for reflink",
+                ));
+                break;
+            }
+        }
+    }
+
+    unsafe { libc::closedir(dirp) };
+
+    if let Some(err) = iter_err {
+        for (s, d) in subdirs {
+            unsafe {
+                libc::close(s);
+                libc::close(d);
+            }
+        }
+        return Err(err);
+    }
+
+    // Clone regular files with bounded 4-way parallelism on open dirfds (hits NVMe/Btrfs
+    // concurrency sweet spot without 12-thread VFS i_rwsem thrashing or PathBuf allocs).
+    let reg_res = if reg_files.len() >= 16 {
+        let chunk_sz = reg_files.len().div_ceil(4);
+        reg_files.par_chunks(chunk_sz).try_for_each(|chunk| {
+            for name in chunk {
+                linux_reflink_file_at(src_dir_fd, dst_dir_fd, name)?;
+            }
+            Ok(())
+        })
+    } else {
+        reg_files
+            .iter()
+            .try_for_each(|name| linux_reflink_file_at(src_dir_fd, dst_dir_fd, name))
+    };
+    if let Err(err) = reg_res {
+        for (s, d) in subdirs {
+            unsafe {
+                libc::close(s);
+                libc::close(d);
+            }
+        }
+        return Err(err);
+    }
+
+    if subdirs.len() >= 2 {
+        let res = subdirs.par_iter().try_for_each(|&(s, d)| linux_reflink_dir_fd(s, d));
+        for (s, d) in subdirs {
+            unsafe {
+                libc::close(s);
+                libc::close(d);
+            }
+        }
+        res
+    } else {
+        let mut res = Ok(());
+        for (s, d) in subdirs {
+            if res.is_ok() {
+                res = linux_reflink_dir_fd(s, d);
+            }
+            unsafe {
+                libc::close(s);
+                libc::close(d);
+            }
+        }
+        res
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_reflink_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
 
     let meta = fs::symlink_metadata(src)?;
     if meta.is_file() {
@@ -167,47 +430,36 @@ fn linux_reflink_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     if meta.is_dir() {
         fs::create_dir_all(dst)?;
-        let entries: Vec<_> = fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
-        if entries.len() >= 8 {
-            entries.par_iter().try_for_each(|entry| {
-                let ftype = entry.file_type()?;
-                let src_child = entry.path();
-                let dst_child = dst.join(entry.file_name());
-                if ftype.is_file() {
-                    linux_reflink_file(&src_child, &dst_child)
-                } else if ftype.is_symlink() {
-                    let target = fs::read_link(&src_child)?;
-                    std::os::unix::fs::symlink(target, &dst_child)
-                } else if ftype.is_dir() {
-                    linux_reflink_tree(&src_child, &dst_child)
-                } else {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "unsupported file type for reflink",
-                    ))
-                }
-            })?;
-        } else {
-            for entry in entries {
-                let ftype = entry.file_type()?;
-                let src_child = entry.path();
-                let dst_child = dst.join(entry.file_name());
-                if ftype.is_file() {
-                    linux_reflink_file(&src_child, &dst_child)?;
-                } else if ftype.is_symlink() {
-                    let target = fs::read_link(&src_child)?;
-                    std::os::unix::fs::symlink(target, &dst_child)?;
-                } else if ftype.is_dir() {
-                    linux_reflink_tree(&src_child, &dst_child)?;
-                } else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "unsupported file type for reflink",
-                    ));
-                }
-            }
+        let src_c = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
+        let dst_c = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
+        let src_fd = unsafe {
+            libc::open(
+                src_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if src_fd < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        return Ok(());
+        let dst_fd = unsafe {
+            libc::open(
+                dst_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dst_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(src_fd) };
+            return Err(err);
+        }
+        let res = linux_reflink_dir_fd(src_fd, dst_fd);
+        unsafe {
+            libc::close(src_fd);
+            libc::close(dst_fd);
+        }
+        return res;
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

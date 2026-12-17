@@ -142,14 +142,68 @@ pub struct StandbyWorker {
 }
 
 impl StandbyWorker {
-    /// Boots a standby `cask-init` worker and waits until its binary wire socket is connected.
+    /// Boots a standby `cask-init` worker using a pre-connected `AF_UNIX` `socketpair(2)`
+    /// (zero filesystem socket creation, zero `sleep` polling, zero Tokio overhead inside worker).
     pub async fn spawn(init_bin: &Path, work_dir: &Path) -> Result<Self> {
         let id = BoxId::generate();
         let worker_dir = work_dir.join(id.as_str());
-        std::fs::create_dir_all(&worker_dir)?;
         let socket_path = worker_dir.join("standby.sock");
-        let _ = std::fs::remove_file(&socket_path);
 
+        #[cfg(unix)]
+        {
+            use std::os::fd::FromRawFd;
+
+            let mut sv = [-1 as libc::c_int; 2];
+            // SAFETY: creating an AF_UNIX SOCK_STREAM socketpair with two valid output slots.
+            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } == 0
+            {
+                // Close parent end on exec, keep child end inherited across posix_spawn!
+                // SAFETY: `sv[0]` is a valid open socket FD.
+                unsafe {
+                    let _ = libc::fcntl(sv[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                let child_fd = sv[1];
+                let spawn_res = Command::new(init_bin)
+                    .arg("--control-fd")
+                    .arg(child_fd.to_string())
+                    .arg("--box-id")
+                    .arg(id.as_str())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                // Parent always closes child end after spawn.
+                // SAFETY: `child_fd` is owned by this function in the parent process.
+                unsafe {
+                    libc::close(child_fd);
+                }
+                match spawn_res {
+                    Ok(child) => {
+                        // SAFETY: `sv[0]` is a valid connected AF_UNIX stream socket.
+                        let std_stream =
+                            unsafe { std::os::unix::net::UnixStream::from_raw_fd(sv[0]) };
+                        std_stream.set_nonblocking(true)?;
+                        let tokio_stream = UnixStream::from_std(std_stream)?;
+                        return Ok(Self {
+                            id,
+                            socket_path,
+                            stream: tokio::sync::Mutex::new(WireStream::new(tokio_stream)),
+                            child: tokio::sync::Mutex::new(child),
+                            next_stream_id: AtomicU32::new(1),
+                        });
+                    }
+                    Err(e) => {
+                        unsafe {
+                            libc::close(sv[0]);
+                        }
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+
+        std::fs::create_dir_all(&worker_dir)?;
+        let _ = std::fs::remove_file(&socket_path);
         let child = Command::new(init_bin)
             .arg("--socket")
             .arg(&socket_path)
@@ -262,9 +316,17 @@ pub struct StandbyWorkerPool {
 impl StandbyWorkerPool {
     pub async fn start(init_bin: &Path, work_dir: &Path, size: usize) -> Result<Self> {
         std::fs::create_dir_all(work_dir)?;
-        let mut workers = Vec::with_capacity(size);
-        for _ in 0..size.max(1) {
-            workers.push(Arc::new(StandbyWorker::spawn(init_bin, work_dir).await?));
+        let count = size.max(1);
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..count {
+            let bin = init_bin.to_path_buf();
+            let dir = work_dir.to_path_buf();
+            set.spawn(async move { StandbyWorker::spawn(&bin, &dir).await });
+        }
+        let mut workers = Vec::with_capacity(count);
+        while let Some(res) = set.join_next().await {
+            let worker = res.map_err(|e| crate::error::CaskError::Process(e.to_string()))??;
+            workers.push(Arc::new(worker));
         }
         Ok(Self {
             workers,
@@ -279,8 +341,11 @@ impl StandbyWorkerPool {
     }
 
     pub async fn shutdown_all(&self) {
+        let mut set = tokio::task::JoinSet::new();
         for w in &self.workers {
-            w.shutdown().await;
+            let w = Arc::clone(w);
+            set.spawn(async move { w.shutdown().await });
         }
+        while set.join_next().await.is_some() {}
     }
 }

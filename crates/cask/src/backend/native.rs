@@ -16,6 +16,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(not(target_os = "linux"))]
 use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
@@ -126,7 +127,11 @@ impl NativeSandboxBackend {
                 let _ = child.kill().await;
                 return Err(CaskError::Timeout(Duration::from_secs(2)));
             }
-            tokio::time::sleep(Duration::from_micros(250)).await;
+            if start.elapsed() < Duration::from_millis(2) {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_micros(250)).await;
+            }
         };
 
         // Send primary Start frame if a command was specified.
@@ -203,53 +208,78 @@ impl NativeSandboxBackend {
         cmd.args(args)
             .envs(&ctx.spec.env)
             .env("CASK_BOX_ID", ctx.spec.id.as_str())
-            .env("CASK_PROFILE", ctx.spec.profile.to_string())
+            .env("CASK_PROFILE", ctx.spec.profile.as_str())
             .env("CASK_ROOTFS", &ctx.rootfs_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(Stdio::null());
 
         if let Some(wd) = &ctx.spec.workdir {
             cmd.current_dir(wd);
-        } else if ctx.rootfs_path.is_dir() {
+        } else if matches!(ctx.spec.image, crate::spec::ImageSource::NativeHost)
+            || ctx.rootfs_path.is_dir()
+        {
             cmd.current_dir(&ctx.rootfs_path);
         }
 
-        let mut child = cmd.spawn()?;
-        let pid = child.id();
+        #[cfg(target_os = "linux")]
+        let (child, pid) = {
+            let (stdout_r, stdout_w) = crate::backend::linux_ns::create_log_pipe()?;
+            let (stderr_r, stderr_w) = crate::backend::linux_ns::create_log_pipe()?;
+            cmd.stdout(Stdio::from(stdout_w))
+                .stderr(Stdio::from(stderr_w));
+            let child = cmd.spawn()?;
+            let pid = child.id();
+            crate::backend::linux_ns::register_log_pipe(
+                stdout_r,
+                LogStreamKind::Stdout,
+                Arc::clone(&ctx.log_ring),
+            );
+            crate::backend::linux_ns::register_log_pipe(
+                stderr_r,
+                LogStreamKind::Stderr,
+                Arc::clone(&ctx.log_ring),
+            );
+            (child, pid)
+        };
 
-        if let Some(mut stdout) = child.stdout.take() {
-            let ring = Arc::clone(&ctx.log_ring);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = stdout.read(&mut buf).await {
-                    if n == 0 {
-                        break;
+        #[cfg(not(target_os = "linux"))]
+        let (child, pid) = {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = cmd.spawn()?;
+            let pid = child.id();
+            if let Some(mut stdout) = child.stdout.take() {
+                let ring = Arc::clone(&ctx.log_ring);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = stdout.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        ring.push(
+                            now_ns(),
+                            LogStreamKind::Stdout,
+                            Bytes::copy_from_slice(&buf[..n]),
+                        );
                     }
-                    ring.push(
-                        now_ns(),
-                        LogStreamKind::Stdout,
-                        Bytes::copy_from_slice(&buf[..n]),
-                    );
-                }
-            });
-        }
-        if let Some(mut stderr) = child.stderr.take() {
-            let ring = Arc::clone(&ctx.log_ring);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = stderr.read(&mut buf).await {
-                    if n == 0 {
-                        break;
+                });
+            }
+            if let Some(mut stderr) = child.stderr.take() {
+                let ring = Arc::clone(&ctx.log_ring);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = stderr.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        ring.push(
+                            now_ns(),
+                            LogStreamKind::Stderr,
+                            Bytes::copy_from_slice(&buf[..n]),
+                        );
                     }
-                    ring.push(
-                        now_ns(),
-                        LogStreamKind::Stderr,
-                        Bytes::copy_from_slice(&buf[..n]),
-                    );
-                }
-            });
-        }
+                });
+            }
+            (child, pid)
+        };
 
         let inst = Arc::new(NativeInstance {
             pid,
@@ -434,8 +464,9 @@ impl BoxBackend for NativeSandboxBackend {
             unsafe {
                 libc::kill(-pid.cast_signed(), libc::SIGKILL);
             }
+        } else {
+            let _ = child.kill().await;
         }
-        let _ = child.kill().await;
         let status = child.wait().await.ok();
         Ok(status.and_then(|s| s.code()))
     }

@@ -2,8 +2,8 @@ use crate::protocol::wire::LogStreamKind;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,6 +56,85 @@ pub struct LogRingBuffer {
     inner: Mutex<RingInner>,
 }
 
+struct DiskSinkState {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    bytes_written: u64,
+    line_buf: Vec<u8>,
+}
+
+impl std::fmt::Debug for DiskSinkState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskSinkState")
+            .field("path", &self.path)
+            .field("bytes_written", &self.bytes_written)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DiskSinkState {
+    const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+    fn new(path: PathBuf) -> Self {
+        let existing_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Self {
+            path,
+            writer: None,
+            bytes_written: existing_bytes,
+            line_buf: Vec::with_capacity(512),
+        }
+    }
+
+    fn append(&mut self, seq: u64, timestamp_ns: u64, stream: LogStreamKind, msg: &[u8]) {
+        #[derive(Serialize)]
+        struct BorrowedLogRecord<'a> {
+            seq: u64,
+            timestamp_ns: u64,
+            stream: LogStreamKind,
+            message: std::borrow::Cow<'a, str>,
+        }
+        if self.bytes_written >= Self::MAX_LOG_BYTES {
+            if let Some(mut w) = self.writer.take() {
+                let _ = w.flush();
+            }
+            let rotated = self.path.with_extension("jsonl.1");
+            let _ = std::fs::rename(&self.path, rotated);
+            self.bytes_written = 0;
+        }
+        if self.writer.is_none() {
+            if let Ok(f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                self.writer = Some(BufWriter::with_capacity(64 * 1024, f));
+            }
+        }
+        let Some(ref mut w) = self.writer else {
+            return;
+        };
+        let rec = BorrowedLogRecord {
+            seq,
+            timestamp_ns,
+            stream,
+            message: String::from_utf8_lossy(msg),
+        };
+        self.line_buf.clear();
+        if serde_json::to_writer(&mut self.line_buf, &rec).is_ok() {
+            self.line_buf.push(b'\n');
+            if w.write_all(&self.line_buf).is_ok() {
+                self.bytes_written += self.line_buf.len() as u64;
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(ref mut w) = self.writer {
+            let _ = w.flush();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RingInner {
     slots: Vec<Option<LogEntry>>,
@@ -64,6 +143,7 @@ struct RingInner {
     len: usize,
     current_bytes: usize,
     dropped: u64,
+    disk_sink: Option<DiskSinkState>,
 }
 
 impl RingInner {
@@ -91,6 +171,7 @@ impl LogRingBuffer {
                 len: 0,
                 current_bytes: 0,
                 dropped: 0,
+                disk_sink: None,
             }),
         }
     }
@@ -99,6 +180,7 @@ impl LogRingBuffer {
     /// (with automatic 16 MiB rotation) so logs survive engine restarts and support cursor pagination.
     pub fn with_disk_sink(max_entries: usize, max_bytes: usize, disk_path: PathBuf) -> Self {
         let mut ring = Self::new(max_entries, max_bytes);
+        ring.inner.get_mut().disk_sink = Some(DiskSinkState::new(disk_path.clone()));
         ring.disk_path = Some(disk_path);
         ring
     }
@@ -106,12 +188,12 @@ impl LogRingBuffer {
     /// Pushes a raw log chunk into the fixed ring buffer in O(1) time.
     #[inline]
     pub fn push(&self, timestamp_ns: u64, stream: LogStreamKind, message: Bytes) -> u64 {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(ref path) = self.disk_path {
-            append_disk_log(path, seq, timestamp_ns, stream, &message);
-        }
         let msg_len = message.len();
         let mut guard = self.inner.lock();
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(ref mut sink) = guard.disk_sink {
+            sink.append(seq, timestamp_ns, stream, &message);
+        }
         guard.ensure_allocated(self.max_entries);
         let mask = guard.mask;
         let cap = mask + 1;
@@ -161,6 +243,9 @@ impl LogRingBuffer {
 
         for (timestamp_ns, stream, message) in entries {
             last_seq += 1;
+            if let Some(ref mut sink) = guard.disk_sink {
+                sink.append(last_seq, timestamp_ns, stream, &message);
+            }
             let msg_len = message.len();
             if guard.len == cap {
                 let head = guard.head;
@@ -246,6 +331,12 @@ impl LogRingBuffer {
     /// Queries a cursor-paginated slice of logs (preferring the disk log when attached, else in-memory ring).
     pub fn query_page(&self, query: &LogQuery) -> LogPage {
         if let Some(ref path) = self.disk_path {
+            {
+                let mut guard = self.inner.lock();
+                if let Some(ref mut sink) = guard.disk_sink {
+                    sink.flush();
+                }
+            }
             if path.is_file() {
                 return query_disk_logs(path, query);
             }
@@ -287,13 +378,22 @@ impl LogRingBuffer {
 /// Queries a persisted NDJSON box log file on disk with cursor, time-window, and stream filters.
 pub fn query_disk_logs(path: &Path, query: &LogQuery) -> LogPage {
     let limit = query.limit.clamp(1, 2000);
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(file) = File::open(path) else {
         return LogPage::default();
     };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::with_capacity(512);
     let mut entries = Vec::new();
     let mut truncated = false;
-    for line in content.lines() {
-        let Ok(rec) = serde_json::from_str::<PersistedLogRecord>(line) else {
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let Ok(rec) = serde_json::from_str::<PersistedLogRecord>(&line) else {
             continue;
         };
         if !matches_query(rec.seq, rec.timestamp_ns, rec.stream, query) {
@@ -333,25 +433,4 @@ fn matches_query(seq: u64, ts: u64, stream: LogStreamKind, q: &LogQuery) -> bool
         }
     }
     true
-}
-
-fn append_disk_log(path: &Path, seq: u64, timestamp_ns: u64, stream: LogStreamKind, msg: &[u8]) {
-    const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() >= MAX_LOG_BYTES {
-            let rotated = path.with_extension("jsonl.1");
-            let _ = std::fs::rename(path, rotated);
-        }
-    }
-    let rec = PersistedLogRecord {
-        seq,
-        timestamp_ns,
-        stream,
-        message: String::from_utf8_lossy(msg).into_owned(),
-    };
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        if let Ok(line) = serde_json::to_string(&rec) {
-            let _ = writeln!(f, "{line}");
-        }
-    }
 }

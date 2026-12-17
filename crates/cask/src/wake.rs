@@ -38,6 +38,7 @@ struct WakeEntry {
     waking: AtomicBool,
     wake_notify: Arc<Notify>,
     wake_count: AtomicU64,
+    last_error: parking_lot::Mutex<Option<String>>,
 }
 
 /// Telemetry returned by a scale-to-zero wake operation.
@@ -115,6 +116,7 @@ impl WakeController {
                         waking: AtomicBool::new(false),
                         wake_notify: Arc::new(Notify::new()),
                         wake_count: AtomicU64::new(0),
+                        last_error: parking_lot::Mutex::new(None),
                     }),
                 );
                 self.total_freezes.fetch_add(1, Ordering::Relaxed);
@@ -150,6 +152,7 @@ impl WakeController {
                         waking: AtomicBool::new(false),
                         wake_notify: Arc::new(Notify::new()),
                         wake_count: AtomicU64::new(0),
+                        last_error: parking_lot::Mutex::new(None),
                     }),
                 );
                 self.total_freezes.fetch_add(1, Ordering::Relaxed);
@@ -181,6 +184,7 @@ impl WakeController {
                 waking: AtomicBool::new(false),
                 wake_notify: Arc::new(Notify::new()),
                 wake_count: AtomicU64::new(0),
+                last_error: parking_lot::Mutex::new(None),
             }),
         );
         self.total_freezes.fetch_add(1, Ordering::Relaxed);
@@ -214,13 +218,21 @@ impl WakeController {
             .ok_or_else(|| CaskError::BoxNotFound(id.to_string()))?
             .clone();
 
-        // Single-flight gate: only one caller restores while concurrent callers await notification.
+        // Single-flight gate: register waiter BEFORE compare_exchange to prevent lost-wakeup deadlocks.
+        let notified = entry.wake_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if entry
             .waking
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            entry.wake_notify.notified().await;
+            if entry.waking.load(Ordering::Acquire) {
+                notified.await;
+            }
+            if let Some(err_msg) = entry.last_error.lock().clone() {
+                return Err(CaskError::Snapshot(err_msg));
+            }
             self.total_coalesced.fetch_add(1, Ordering::Relaxed);
             return Ok((
                 WakeOutcome {
@@ -233,14 +245,11 @@ impl WakeController {
         }
 
         let wake_res: Result<Option<MappedSnapshot>> = match &entry.target {
-            FrozenTarget::DemandPagedCaskSnap { snapshot_id } => {
-                // Remove old stopped record so restored Box reclaims the exact same BoxId.
-                let _ = self.runtime.destroy(id).await;
-                self.runtime
-                    .restore_demand_paged(snapshot_id, id.clone())
-                    .await
-                    .map(|(_status, mapped)| Some(mapped))
-            }
+            FrozenTarget::DemandPagedCaskSnap { snapshot_id } => self
+                .runtime
+                .restore_demand_paged_in_place(snapshot_id, id)
+                .await
+                .map(|(_status, mapped)| Some(mapped)),
             FrozenTarget::CloudHypervisorVm {
                 snap_dir,
                 box_dir,
@@ -287,6 +296,7 @@ impl WakeController {
             }
         };
 
+        *entry.last_error.lock() = wake_res.as_ref().err().map(ToString::to_string);
         entry.waking.store(false, Ordering::Release);
         entry.last_activity_ms.store(now_ms(), Ordering::Relaxed);
         entry.wake_count.fetch_add(1, Ordering::Relaxed);
