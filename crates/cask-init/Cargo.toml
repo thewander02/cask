@@ -1,0 +1,36 @@
+[package]
+name = "cask-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["virtualization", "os::linux-apis"]
+description = "Minimal PID-1 microVM & sandbox guest supervisor for Cask"
+
+[[bin]]
+name = "cask-init"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1.10"
+cask = { package = "cask-runtime", version = "0.1.0", path = "../cask", default-features = false }
+libc = "0.2"
+serde_json = "1.0"
+tokio = { version = "1.48", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "signal",
+    "sync",
+    "time",
+] }
+
+[lints]
+workspace = true

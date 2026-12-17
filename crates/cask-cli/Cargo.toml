@@ -1,0 +1,42 @@
+[package]
+name = "cask-box"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["virtualization", "command-line-utilities"]
+description = "CLI (`cask`) and benchmark suite for the Cask hybrid container/microVM runtime"
+
+[[bin]]
+name = "cask"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { version = "1.8", features = ["rayon"] }
+bytes = "1.10"
+cask = { package = "cask-runtime", version = "0.1.0", path = "../cask" }
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.48", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

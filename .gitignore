@@ -1,0 +1,5 @@
+/target
+/.cask-local
+.DS_Store
+*.swp
+*.swo

@@ -1,0 +1,72 @@
+[package]
+name = "cask-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/cask-runtime"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description.workspace = true
+
+[features]
+default = ["runtime", "registry"]
+runtime = [
+    "dep:async-trait",
+    "dep:blake3",
+    "dep:dashmap",
+    "dep:flate2",
+    "dep:hex",
+    "dep:lz4_flex",
+    "dep:memmap2",
+    "dep:parking_lot",
+    "dep:rayon",
+    "dep:sha2",
+    "dep:tar",
+    "dep:tracing",
+    "dep:uuid",
+    "dep:zstd",
+    "tokio/fs",
+    "tokio/process",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+    "tokio/sync",
+    "tokio/time",
+]
+registry = ["runtime", "dep:reqwest", "dep:futures-util"]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+blake3 = { version = "1.8", features = ["rayon", "mmap"], optional = true }
+bytes = "1.10"
+crc32fast = "1.4"
+dashmap = { version = "6.1", optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
+futures-util = { version = "0.3", optional = true }
+hex = { version = "0.4", optional = true }
+libc = "0.2"
+lz4_flex = { version = "0.11", optional = true }
+memmap2 = { version = "0.9", optional = true }
+parking_lot = { version = "0.12", optional = true }
+rayon = { version = "1.10", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = { version = "0.10", optional = true }
+tar = { version = "0.4", optional = true }
+thiserror = "2.0"
+tokio = { version = "1.48", features = [
+    "io-util",
+    "macros",
+    "net",
+] }
+tracing = { version = "0.1", optional = true }
+uuid = { version = "1.18", features = ["v4", "fast-rng", "serde"], optional = true }
+zstd = { version = "0.13", optional = true }
+
+[lints]
+workspace = true
